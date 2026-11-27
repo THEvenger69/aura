@@ -28,11 +28,6 @@ if [[ ! -d "$MODELS_DIR/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8" ]]; then
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2" \
     | tar -xjf - -C "$MODELS_DIR"
 fi
-if [[ ! -d "$MODELS_DIR/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01" ]]; then
-  curl -fL --progress-bar \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2" \
-    | tar -xjf - -C "$MODELS_DIR"
-fi
 
 echo "==> [1/4] Vérification de Piper TTS (Linux x86_64)..."
 if [[ ! -x "$PIPER_DIR/piper/piper" ]]; then

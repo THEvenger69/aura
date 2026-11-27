@@ -272,11 +272,12 @@ async fn orchestrator_main(
     let agy = Arc::new(Mutex::new(AgyBridge::new()));
     let tts = Arc::new(Mutex::new(TtsController::new(ui_tx.clone())));
 
-    // Background hands-free "Hey Aura" / "Dis Aura" wake-word listener
+    // Background hands-free "Hey Aura" / "Dis Aura" wake-word listener (Silero VAD + warm Parakeet)
     let (wake_paused_tx, wake_paused_rx) = watch::channel(!cfg.wake_word.enabled);
-    let (wake_trigger_tx, mut wake_trigger_rx) = mpsc::unbounded_channel::<String>();
+    let (wake_trigger_tx, mut wake_trigger_rx) = mpsc::unbounded_channel::<crate::wake_word::WakeTrigger>();
     crate::wake_word::spawn_wake_word_loop(
-        cfg.wake_word.clone(),
+        cfg.clone(),
+        Arc::clone(&stt),
         wake_paused_rx,
         wake_trigger_tx,
     );
@@ -318,13 +319,27 @@ async fn orchestrator_main(
             Some(act) = action_rx.recv() => {
                 handle_user_action(&state, act).await;
             }
-            Some(_kw) = wake_trigger_rx.recv() => {
+            Some(trigger) = wake_trigger_rx.recv() => {
                 let can_trigger = {
                     let st = state.lock().await;
                     st.cfg.wake_word.enabled && st.phase == Phase::Hidden
                 };
                 if can_trigger {
-                    start_session(&state, true, true).await;
+                    match trigger {
+                        crate::wake_word::WakeTrigger::ListenOnly => {
+                            start_session(&state, true, true).await;
+                        }
+                        crate::wake_word::WakeTrigger::OneShotCommand(cmd_text) => {
+                            start_session(&state, false, false).await;
+                            {
+                                let mut st = state.lock().await;
+                                st.phase = Phase::Working;
+                                st.has_turn_content = true;
+                                let _ = st.ui_tx.send(UiEvent::TranscriptReady(cmd_text.clone()));
+                            }
+                            spawn_agent_turn(Arc::clone(&state), cmd_text).await;
+                        }
+                    }
                 }
             }
             _ = ttl_tick.tick() => {
