@@ -31,6 +31,7 @@ unsafe extern "C" {
     ) -> i32;
     fn aura_asr_destroy(rec_ptr: *mut c_void);
 
+    #[allow(dead_code)]
     fn aura_kws_create(
         encoder_path: *const c_char,
         decoder_path: *const c_char,
@@ -40,6 +41,7 @@ unsafe extern "C" {
         keywords_score: f32,
         keywords_threshold: f32,
     ) -> *mut c_void;
+    #[allow(dead_code)]
     fn aura_kws_feed(
         kws_ptr: *mut c_void,
         samples: *const f32,
@@ -47,7 +49,9 @@ unsafe extern "C" {
         out_buf: *mut c_char,
         out_cap: i32,
     ) -> i32;
+    #[allow(dead_code)]
     fn aura_kws_reset(kws_ptr: *mut c_void);
+    #[allow(dead_code)]
     fn aura_kws_destroy(kws_ptr: *mut c_void);
 }
 
@@ -201,12 +205,14 @@ impl Drop for ParakeetRecognizer {
 }
 
 /// Ultra-lightweight (<5 MB model, 1 CPU thread) continuous wake-word detector ("Hey Aura" / "Dis Aura").
+#[allow(dead_code)]
 pub struct WakeWordSpotter {
     ptr: *mut c_void,
 }
 
 unsafe impl Send for WakeWordSpotter {}
 
+#[allow(dead_code)]
 impl WakeWordSpotter {
     pub const DEFAULT_KEYWORDS_BPE: &'static str = "\
 ▁HE Y ▁A UR A @hey_aura\n\

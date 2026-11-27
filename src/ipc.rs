@@ -8,6 +8,11 @@ pub fn socket_path() -> PathBuf {
     PathBuf::from(runtime).join("aura-siri.sock")
 }
 
+pub fn ui_state_path() -> PathBuf {
+    let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(runtime).join("aura-ui-state.json")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
@@ -19,6 +24,14 @@ pub enum IpcCommand {
     Hide,
     Status,
     Quit,
+    Submit { text: String },
+    Typing,
+    Local { action: String },
+    CycleModel,
+    ToggleTts,
+    ToggleWakeWord,
+    Unmute,
+    NewChat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

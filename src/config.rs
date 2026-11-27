@@ -7,6 +7,8 @@ use std::path::PathBuf;
 pub struct AuraConfig {
     /// Default Antigravity model ID (gemini-4-hydrogen-low, gemini-4-hydrogen-medium, gemini-4-hydrogen-high)
     pub model: String,
+    /// UI host mode: "auto" (uses omarchy-dynamic-island if installed), "island", or "standalone"
+    pub ui_mode: String,
     /// Seconds to keep warm models/processes alive before exiting to 0 MB RAM
     pub warm_ttl_secs: u64,
     /// Post-speech silence duration (ms) before finalizing a voice request
@@ -115,6 +117,7 @@ impl Default for AuraConfig {
     fn default() -> Self {
         Self {
             model: "gemini-4-hydrogen-low".to_string(),
+            ui_mode: "auto".to_string(),
             warm_ttl_secs: 1800,
             vad_silence_ms: 1150,
             vad_threshold: 0.35,
@@ -195,6 +198,18 @@ impl AuraConfig {
             "gemini-4-hydrogen-low" => "gemini-4-hydrogen-medium",
             "gemini-4-hydrogen-medium" => "gemini-4-hydrogen-high",
             _ => "gemini-4-hydrogen-low",
+        }
+    }
+
+    /// Returns true when Aura should render its dictation/response UI inside omarchy-dynamic-island
+    /// (while keeping the fullscreen click-through RGB border active).
+    pub fn use_island_ui(&self) -> bool {
+        match self.ui_mode.to_lowercase().as_str() {
+            "island" => true,
+            "standalone" => false,
+            _ => dirs::config_dir()
+                .map(|c| c.join("omarchy/plugins/omarchy-dynamic-island/Island.qml").exists())
+                .unwrap_or(false),
         }
     }
 }

@@ -16,7 +16,7 @@ use crate::audio_capture::{CaptureSignal, StreamingVoiceOutcome, capture_and_tra
 use crate::config::AuraConfig;
 use crate::hud_gtk::HudController;
 use crate::hypr_context::{ActiveContext, check_audio_mute_warning, query_active_context, unmute_default_audio};
-use crate::ipc::{IpcCommand, UiEvent, UserAction, VisualMode, socket_path};
+use crate::ipc::{IpcCommand, UiEvent, UserAction, VisualMode, socket_path, ui_state_path};
 use crate::local_actions::{LocalAction, execute_local_action, try_match_intent};
 use crate::overlay_gl::OverlayController;
 use crate::stt::SttEngine;
@@ -79,6 +79,28 @@ fn main() -> Result<()> {
         "hide" => send_client_command(IpcCommand::Hide, false),
         "status" => send_client_command(IpcCommand::Status, false),
         "quit" => send_client_command(IpcCommand::Quit, false),
+        "submit" => {
+            let text = args[1..].join(" ").trim().to_string();
+            if text.is_empty() {
+                Ok(())
+            } else {
+                send_client_command(IpcCommand::Submit { text }, true)
+            }
+        }
+        "typing" => send_client_command(IpcCommand::Typing, false),
+        "local" => {
+            let action = args.get(1).cloned().unwrap_or_default();
+            if action.is_empty() {
+                Ok(())
+            } else {
+                send_client_command(IpcCommand::Local { action }, true)
+            }
+        }
+        "cycle-model" => send_client_command(IpcCommand::CycleModel, false),
+        "toggle-tts" => send_client_command(IpcCommand::ToggleTts, false),
+        "toggle-wake-word" => send_client_command(IpcCommand::ToggleWakeWord, false),
+        "unmute" => send_client_command(IpcCommand::Unmute, false),
+        "new-chat" => send_client_command(IpcCommand::NewChat, false),
         other => {
             eprintln!("Commande inconnue : {other}");
             print_usage();
@@ -177,8 +199,17 @@ fn run_daemon() -> Result<()> {
     let main_loop = glib::MainLoop::new(None, false);
     let main_loop_quit = main_loop.clone();
 
+    let boot_cfg = AuraConfig::load_or_create();
+    let use_island = boot_cfg.use_island_ui();
+
     let overlay = OverlayController::new();
-    let hud = Rc::new(HudController::new(overlay, action_tx));
+    let hud = if use_island {
+        None
+    } else {
+        Some(Rc::new(HudController::new(overlay.clone(), action_tx)))
+    };
+    let mut island_pub = IslandStatePublisher::new(&boot_cfg);
+    island_pub.flush_now();
 
     // Spawn Tokio orchestrator & Unix IPC server in background thread
     std::thread::spawn(move || {
@@ -195,15 +226,244 @@ fn run_daemon() -> Result<()> {
     });
 
     // Pump UiEvents onto GTK4 main thread with zero polling overhead
-    let hud_events = Rc::clone(&hud);
+    let hud_events = hud.clone();
+    let overlay_events = overlay;
     glib::MainContext::default().spawn_local(async move {
         while let Some(ev) = ui_rx.recv().await {
-            hud_events.handle_event(ev);
+            island_pub.handle_event(&ev);
+            if let Some(ref h) = hud_events {
+                h.handle_event(ev);
+            } else {
+                // Island mode: omarchy-dynamic-island renders the dictation bar & responses,
+                // while Aura still drives the fullscreen click-through Apple Intelligence RGB border!
+                match ev {
+                    UiEvent::Show { voice_mode, rounding, .. } => {
+                        let init_mode = if voice_mode {
+                            VisualMode::Listening
+                        } else {
+                            VisualMode::Thinking
+                        };
+                        overlay_events.show(rounding, init_mode);
+                    }
+                    UiEvent::Hide => overlay_events.hide(),
+                    UiEvent::SetMode { mode, .. } => overlay_events.set_mode(mode),
+                    UiEvent::AudioLevel(level) => overlay_events.set_audio_level(level),
+                    UiEvent::LocalResult { .. } => overlay_events.set_mode(VisualMode::Speaking),
+                    _ => {}
+                }
+            }
         }
+        island_pub.reset_hidden();
     });
 
     main_loop.run();
     Ok(())
+}
+
+/// Publishes live Aura UI state atomically to `$XDG_RUNTIME_DIR/aura-ui-state.json`
+/// so `omarchy-dynamic-island` renders the dictation bar, options, and responses in real time.
+struct IslandStatePublisher {
+    visible: bool,
+    voice_mode: bool,
+    mode: String,
+    is_local: bool,
+    status_text: String,
+    audio_level: f32,
+    cwd: String,
+    model_label: String,
+    tts_enabled: bool,
+    wake_word_enabled: bool,
+    mute_warning: String,
+    partial_transcript: String,
+    transcript: String,
+    tool_active: bool,
+    tool_badge: String,
+    response_text: String,
+    error_text: String,
+    last_audio_flush: Instant,
+}
+
+impl IslandStatePublisher {
+    fn new(cfg: &AuraConfig) -> Self {
+        Self {
+            visible: false,
+            voice_mode: false,
+            mode: "listening".to_string(),
+            is_local: false,
+            status_text: String::new(),
+            audio_level: 0.0,
+            cwd: "~".to_string(),
+            model_label: AuraConfig::short_model_label(&cfg.model),
+            tts_enabled: cfg.tts.enabled,
+            wake_word_enabled: cfg.wake_word.enabled,
+            mute_warning: String::new(),
+            partial_transcript: String::new(),
+            transcript: String::new(),
+            tool_active: false,
+            tool_badge: String::new(),
+            response_text: String::new(),
+            error_text: String::new(),
+            last_audio_flush: Instant::now(),
+        }
+    }
+
+    fn mode_str(mode: VisualMode) -> &'static str {
+        match mode {
+            VisualMode::Listening => "listening",
+            VisualMode::Thinking => "thinking",
+            VisualMode::ToolRunning => "tool",
+            VisualMode::Speaking => "speaking",
+        }
+    }
+
+    fn reset_hidden(&mut self) {
+        self.visible = false;
+        self.audio_level = 0.0;
+        self.tool_active = false;
+        self.tool_badge.clear();
+        self.partial_transcript.clear();
+        self.flush_now();
+    }
+
+    fn handle_event(&mut self, ev: &UiEvent) {
+        let mut immediate = true;
+        match ev {
+            UiEvent::Show {
+                voice_mode,
+                cwd_display,
+                mute_warning,
+                model_label,
+                tts_enabled,
+                wake_word_enabled,
+                ..
+            } => {
+                self.visible = true;
+                self.voice_mode = *voice_mode;
+                self.mode = if *voice_mode { "listening" } else { "thinking" }.to_string();
+                self.is_local = false;
+                self.cwd = cwd_display.clone();
+                self.model_label = model_label.clone();
+                self.tts_enabled = *tts_enabled;
+                self.wake_word_enabled = *wake_word_enabled;
+                self.mute_warning = mute_warning.clone().unwrap_or_default();
+                self.error_text.clear();
+            }
+            UiEvent::Hide => {
+                self.visible = false;
+                self.audio_level = 0.0;
+                self.tool_active = false;
+                self.tool_badge.clear();
+                self.partial_transcript.clear();
+            }
+            UiEvent::SetMode { mode, status_text } => {
+                self.mode = Self::mode_str(*mode).to_string();
+                self.is_local = status_text.contains("sans IA");
+                self.status_text = status_text.clone();
+            }
+            UiEvent::AudioLevel(level) => {
+                self.audio_level = level.clamp(0.0, 1.0);
+                immediate = false;
+                if self.last_audio_flush.elapsed() >= Duration::from_millis(55) {
+                    self.last_audio_flush = Instant::now();
+                    self.flush_now();
+                }
+            }
+            UiEvent::PartialTranscript(p) => {
+                self.status_text = "Transcription en direct".to_string();
+                self.partial_transcript = p.clone();
+            }
+            UiEvent::TranscriptReady(t) => {
+                self.partial_transcript.clear();
+                self.transcript = t.clone();
+            }
+            UiEvent::ToolActivity { active, badge } => {
+                self.tool_active = *active;
+                self.tool_badge = if *active { badge.clone() } else { String::new() };
+            }
+            UiEvent::LocalResult { text } => {
+                self.tool_active = false;
+                self.tool_badge.clear();
+                self.mode = "speaking".to_string();
+                self.is_local = true;
+                self.status_text = "Exécuté localement · sans IA".to_string();
+                self.error_text.clear();
+                self.response_text = text.clone();
+            }
+            UiEvent::StreamClear => {
+                self.response_text.clear();
+                self.error_text.clear();
+                self.transcript.clear();
+                self.partial_transcript.clear();
+                self.tool_active = false;
+                self.tool_badge.clear();
+                self.is_local = false;
+            }
+            UiEvent::StreamDelta(delta) => {
+                self.response_text.push_str(delta);
+                if !self.response_text.trim().is_empty() {
+                    self.status_text = "Gemini 4 Hydrogen".to_string();
+                    self.is_local = false;
+                }
+            }
+            UiEvent::TurnFinished => {
+                self.tool_active = false;
+                self.tool_badge.clear();
+            }
+            UiEvent::ErrorBanner(err) => {
+                self.tool_active = false;
+                self.tool_badge.clear();
+                self.status_text = "Attention".to_string();
+                self.error_text = err.clone();
+            }
+            UiEvent::ModelUpdated(label) => {
+                self.model_label = label.clone();
+            }
+            UiEvent::TtsToggled(enabled) => {
+                self.tts_enabled = *enabled;
+            }
+            UiEvent::WakeWordToggled(enabled) => {
+                self.wake_word_enabled = *enabled;
+            }
+            UiEvent::MuteWarning(warn) => {
+                self.mute_warning = warn.clone().unwrap_or_default();
+            }
+        }
+        if immediate {
+            self.flush_now();
+        }
+    }
+
+    fn flush_now(&self) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let payload = json!({
+            "visible": self.visible,
+            "voice_mode": self.voice_mode,
+            "mode": self.mode,
+            "is_local": self.is_local,
+            "status_text": self.status_text,
+            "audio_level": (self.audio_level * 1000.0).round() / 1000.0,
+            "cwd": self.cwd,
+            "model_label": self.model_label,
+            "tts_enabled": self.tts_enabled,
+            "wake_word_enabled": self.wake_word_enabled,
+            "mute_warning": self.mute_warning,
+            "partial_transcript": self.partial_transcript,
+            "transcript": self.transcript,
+            "tool_active": self.tool_active,
+            "tool_badge": self.tool_badge,
+            "response_text": self.response_text.trim_end(),
+            "error_text": self.error_text,
+            "updated_ms": now_ms,
+        });
+        let dst = ui_state_path();
+        let tmp = dst.with_extension("json.tmp");
+        if std::fs::write(&tmp, payload.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
 }
 
 use std::rc::Rc;
@@ -444,12 +704,80 @@ async fn handle_ipc_command(
                 start_session(state, false, false).await;
             }
         }
+        IpcCommand::Submit { text } => {
+            let trimmed = text.trim().to_string();
+            if !trimmed.is_empty() {
+                let is_hidden = state.lock().await.phase == Phase::Hidden;
+                if is_hidden {
+                    start_session(state, false, false).await;
+                }
+                handle_user_action(state, UserAction::SubmitText(trimmed)).await;
+            }
+        }
+        IpcCommand::Typing => {
+            handle_user_action(state, UserAction::TypingStarted).await;
+        }
+        IpcCommand::Local { action } => {
+            if let Some(local_act) = parse_local_action_key(&action) {
+                let is_hidden = state.lock().await.phase == Phase::Hidden;
+                if is_hidden {
+                    start_session(state, false, false).await;
+                }
+                handle_user_action(state, UserAction::TriggerLocalAction(local_act)).await;
+            } else {
+                reply_json = json!({ "ok": false, "error": format!("unknown local action: {action}") }).to_string();
+            }
+        }
+        IpcCommand::CycleModel => {
+            handle_user_action(state, UserAction::CycleModel).await;
+        }
+        IpcCommand::ToggleTts => {
+            handle_user_action(state, UserAction::ToggleTts).await;
+        }
+        IpcCommand::ToggleWakeWord => {
+            handle_user_action(state, UserAction::ToggleWakeWord).await;
+        }
+        IpcCommand::Unmute => {
+            handle_user_action(state, UserAction::UnmuteAudio).await;
+        }
+        IpcCommand::NewChat => {
+            handle_user_action(state, UserAction::NewConversation).await;
+        }
     }
 
     if let Some(tx) = reply_tx {
         let _ = tx.send(reply_json);
     }
     should_quit
+}
+
+fn parse_local_action_key(key: &str) -> Option<LocalAction> {
+    match key.trim().to_lowercase().as_str() {
+        "vol-up" | "volume-up" => Some(LocalAction::VolumeUp),
+        "vol-down" | "volume-down" => Some(LocalAction::VolumeDown),
+        "mute" => Some(LocalAction::MuteToggle),
+        "mic-mute" => Some(LocalAction::MicMuteToggle),
+        "bright-up" | "brightness-up" => Some(LocalAction::BrightnessUp),
+        "bright-down" | "brightness-down" => Some(LocalAction::BrightnessDown),
+        "play-pause" | "media-toggle" => Some(LocalAction::MediaPlayPause),
+        "media-next" => Some(LocalAction::MediaNext),
+        "media-prev" => Some(LocalAction::MediaPrev),
+        "time" => Some(LocalAction::TimeNow),
+        "date" => Some(LocalAction::DateToday),
+        "battery" => Some(LocalAction::BatteryStatus),
+        "system" => Some(LocalAction::SystemSummary),
+        "nightlight" => Some(LocalAction::NightlightToggle),
+        "dnd" => Some(LocalAction::DoNotDisturbToggle),
+        "wallpaper" => Some(LocalAction::WallpaperNext),
+        "screenshot" => Some(LocalAction::ScreenshotRegion),
+        "screenshot-full" => Some(LocalAction::ScreenshotFullscreen),
+        "ocr" => Some(LocalAction::OcrScreen),
+        "terminal" => Some(LocalAction::LaunchTerminal),
+        "browser" => Some(LocalAction::LaunchBrowser),
+        "files" => Some(LocalAction::LaunchFiles),
+        "lock" => Some(LocalAction::LockScreen),
+        _ => None,
+    }
 }
 
 async fn handle_user_action(state: &Arc<Mutex<DaemonState>>, act: UserAction) {

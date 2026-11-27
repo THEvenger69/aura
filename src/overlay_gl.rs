@@ -86,6 +86,18 @@ impl OverlayController {
         window.set_can_target(false);
         window.set_focusable(false);
 
+        // Ensure the fullscreen layer-shell surface is ALWAYS transparent in the center,
+        // even when Aura's standalone GTK HUD is suppressed in Dynamic Island mode.
+        let css = gtk4::CssProvider::new();
+        css.load_from_string("window.aura-overlay-win { background: transparent; }");
+        if let Some(display) = gtk4::gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
         let gl_area = gtk4::GLArea::new();
         gl_area.set_has_depth_buffer(false);
         gl_area.set_has_stencil_buffer(false);
