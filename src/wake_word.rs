@@ -50,7 +50,15 @@ pub fn spawn_wake_word_loop(
             }
 
             let Ok(mut child) = Command::new("pw-record")
-                .args(["--raw", "--format=s16", "--rate=16000", "--channels=1", "-"])
+                .args([
+                    "--raw",
+                    "--format=s16",
+                    "--rate=16000",
+                    "--channels=1",
+                    "-P",
+                    "{ node.name = aura-wake application.name = aura }",
+                    "-",
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
