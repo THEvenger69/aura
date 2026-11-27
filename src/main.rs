@@ -9,6 +9,7 @@ mod overlay_gl;
 mod sherpa;
 mod stt;
 mod tts;
+mod wake_word;
 
 use crate::agy_bridge::{AgyBridge, AgyStreamEvent};
 use crate::audio_capture::{CaptureSignal, StreamingVoiceOutcome, capture_and_transcribe_live};
@@ -219,6 +220,12 @@ struct DaemonState {
     agy: Arc<Mutex<AgyBridge>>,
     tts: Arc<Mutex<TtsController>>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
+    wake_paused_tx: watch::Sender<bool>,
+}
+
+fn sync_wake_word_pause(st: &DaemonState) {
+    let should_pause = !st.cfg.wake_word.enabled || st.phase != Phase::Hidden;
+    let _ = st.wake_paused_tx.send(should_pause);
 }
 
 async fn orchestrator_main(
@@ -265,6 +272,15 @@ async fn orchestrator_main(
     let agy = Arc::new(Mutex::new(AgyBridge::new()));
     let tts = Arc::new(Mutex::new(TtsController::new(ui_tx.clone())));
 
+    // Background hands-free "Hey Aura" / "Dis Aura" wake-word listener
+    let (wake_paused_tx, wake_paused_rx) = watch::channel(!cfg.wake_word.enabled);
+    let (wake_trigger_tx, mut wake_trigger_rx) = mpsc::unbounded_channel::<String>();
+    crate::wake_word::spawn_wake_word_loop(
+        cfg.wake_word.clone(),
+        wake_paused_rx,
+        wake_trigger_tx,
+    );
+
     // Pre-warm Parakeet STT in background on daemon launch so the very first voice turn decodes in <700ms
     {
         let stt_boot = Arc::clone(&stt);
@@ -286,6 +302,7 @@ async fn orchestrator_main(
         agy,
         tts,
         ui_tx,
+        wake_paused_tx,
     }));
 
     let mut ttl_tick = tokio::time::interval(Duration::from_secs(30));
@@ -300,6 +317,15 @@ async fn orchestrator_main(
             }
             Some(act) = action_rx.recv() => {
                 handle_user_action(&state, act).await;
+            }
+            Some(_kw) = wake_trigger_rx.recv() => {
+                let can_trigger = {
+                    let st = state.lock().await;
+                    st.cfg.wake_word.enabled && st.phase == Phase::Hidden
+                };
+                if can_trigger {
+                    start_session(&state, true, true).await;
+                }
             }
             _ = ttl_tick.tick() => {
                 if reap_idle_children(&state).await {
@@ -338,11 +364,13 @@ async fn handle_ipc_command(
                 "state": phase_name,
                 "model": st.cfg.model,
                 "tts_enabled": st.cfg.tts.enabled,
+                "wake_word_enabled": st.cfg.wake_word.enabled,
             })
             .to_string();
         }
         IpcCommand::Quit => {
             let mut st = state.lock().await;
+            let _ = st.wake_paused_tx.send(true);
             abort_active_operations(&mut st).await;
             st.stt.lock().await.shutdown().await;
             st.agy.lock().await.reset().await;
@@ -354,6 +382,7 @@ async fn handle_ipc_command(
             abort_active_operations(&mut st).await;
             st.phase = Phase::Hidden;
             st.has_turn_content = false;
+            sync_wake_word_pause(&st);
             let _ = st.ui_tx.send(UiEvent::Hide);
         }
         IpcCommand::Cancel => {
@@ -394,6 +423,7 @@ async fn handle_ipc_command(
                 let mut st = state.lock().await;
                 abort_active_operations(&mut st).await;
                 st.phase = Phase::Hidden;
+                sync_wake_word_pause(&st);
                 let _ = st.ui_tx.send(UiEvent::Hide);
             } else {
                 start_session(state, false, false).await;
@@ -475,6 +505,17 @@ async fn handle_user_action(state: &Arc<Mutex<DaemonState>>, act: UserAction) {
                 let _ = std::fs::write(AuraConfig::config_path(), raw);
             }
         }
+        UserAction::ToggleWakeWord => {
+            let mut st = state.lock().await;
+            st.last_activity = Instant::now();
+            st.cfg.wake_word.enabled = !st.cfg.wake_word.enabled;
+            let enabled = st.cfg.wake_word.enabled;
+            sync_wake_word_pause(&st);
+            let _ = st.ui_tx.send(UiEvent::WakeWordToggled(enabled));
+            if let Ok(raw) = toml::to_string_pretty(&st.cfg) {
+                let _ = std::fs::write(AuraConfig::config_path(), raw);
+            }
+        }
         UserAction::UnmuteAudio => {
             unmute_default_audio().await;
             let st = state.lock().await;
@@ -521,6 +562,7 @@ async fn handle_escape(state: &Arc<Mutex<DaemonState>>) {
         abort_active_operations(&mut st).await;
         st.phase = Phase::Hidden;
         st.has_turn_content = false;
+        sync_wake_word_pause(&st);
         let _ = st.ui_tx.send(UiEvent::Hide);
     }
 }
@@ -553,6 +595,7 @@ async fn start_session(state: &Arc<Mutex<DaemonState>>, voice_mode: bool, auto_v
         } else {
             Phase::IdleShown
         };
+        sync_wake_word_pause(&st);
 
         let label = AuraConfig::short_model_label(&st.cfg.model);
         let _ = st.ui_tx.send(UiEvent::Show {
@@ -562,6 +605,7 @@ async fn start_session(state: &Arc<Mutex<DaemonState>>, voice_mode: bool, auto_v
             mute_warning: None,
             model_label: label,
             tts_enabled: st.cfg.tts.enabled,
+            wake_word_enabled: st.cfg.wake_word.enabled,
         });
         let _ = st.ui_tx.send(UiEvent::SetMode {
             mode: if voice_mode {
@@ -697,6 +741,7 @@ async fn run_local_action_inner(state: Arc<Mutex<DaemonState>>, action: LocalAct
                 st.phase = Phase::Hidden;
                 st.has_turn_content = false;
                 st.work_task = None;
+                sync_wake_word_pause(&st);
                 let _ = ui_tx.send(UiEvent::Hide);
             } else {
                 let _ = ui_tx.send(UiEvent::LocalResult {
@@ -853,7 +898,8 @@ async fn reap_idle_children(state: &Arc<Mutex<DaemonState>>) -> bool {
         st.stt.lock().await.shutdown().await;
         st.agy.lock().await.reset().await;
         st.tts.lock().await.stop_immediately().await;
-        return true;
+        // Keep the lightweight daemon running when hands-free "Hey Aura" wake word is active
+        return !st.cfg.wake_word.enabled;
     }
     false
 }

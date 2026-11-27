@@ -34,6 +34,7 @@ Le script `./install.sh` :
 
 | Raccourci | Action |
 | :--- | :--- |
+| **`« Hey Aura »` / `« Dis Aura »`** | Déclenchement **mains-libres** par mot-clé (local, 1 thread CPU, activable dans `⋯`) |
 | `SUPER + Z` | Ouvrir Aura en **mode vocal / hybride** (ou valider immédiatement la phrase en cours) |
 | `SUPER + ALT + A` | Ouvrir Aura directement en **mode écrit** |
 | `Entrée` | Envoyer la demande |

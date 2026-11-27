@@ -39,6 +39,7 @@ pub enum UiEvent {
         mute_warning: Option<String>,
         model_label: String,
         tts_enabled: bool,
+        wake_word_enabled: bool,
     },
     Hide,
     SetMode {
@@ -61,6 +62,7 @@ pub enum UiEvent {
     ErrorBanner(String),
     ModelUpdated(String),
     TtsToggled(bool),
+    WakeWordToggled(bool),
     MuteWarning(Option<String>),
 }
 
@@ -72,6 +74,7 @@ pub enum UserAction {
     EscapePressed,
     CycleModel,
     ToggleTts,
+    ToggleWakeWord,
     UnmuteAudio,
     NewConversation,
 }

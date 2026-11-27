@@ -30,6 +30,25 @@ unsafe extern "C" {
         out_cap: i32,
     ) -> i32;
     fn aura_asr_destroy(rec_ptr: *mut c_void);
+
+    fn aura_kws_create(
+        encoder_path: *const c_char,
+        decoder_path: *const c_char,
+        joiner_path: *const c_char,
+        tokens_path: *const c_char,
+        keywords_buf: *const c_char,
+        keywords_score: f32,
+        keywords_threshold: f32,
+    ) -> *mut c_void;
+    fn aura_kws_feed(
+        kws_ptr: *mut c_void,
+        samples: *const f32,
+        n: i32,
+        out_buf: *mut c_char,
+        out_cap: i32,
+    ) -> i32;
+    fn aura_kws_reset(kws_ptr: *mut c_void);
+    fn aura_kws_destroy(kws_ptr: *mut c_void);
 }
 
 pub struct SileroVad {
@@ -176,6 +195,97 @@ impl Drop for ParakeetRecognizer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe { aura_asr_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Ultra-lightweight (<5 MB model, 1 CPU thread) continuous wake-word detector ("Hey Aura" / "Dis Aura").
+pub struct WakeWordSpotter {
+    ptr: *mut c_void,
+}
+
+unsafe impl Send for WakeWordSpotter {}
+
+impl WakeWordSpotter {
+    pub const DEFAULT_KEYWORDS_BPE: &'static str = "\
+▁HE Y ▁A UR A @hey_aura\n\
+▁HE Y ▁OR A @hey_aura\n\
+▁HE Y ▁O RA @hey_aura\n\
+▁HE ▁A UR A @hey_aura\n\
+▁HE ▁OR A @hey_aura\n\
+▁DIS ▁OR A @dis_aura\n\
+▁DIS ▁A UR A @dis_aura\n";
+
+    pub fn new(model_dir: &Path, score: f32, threshold: f32) -> Result<Self> {
+        let encoder = model_dir.join("encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx");
+        let decoder = model_dir.join("decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx");
+        let joiner = model_dir.join("joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx");
+        let tokens = model_dir.join("tokens.txt");
+
+        for p in [&encoder, &decoder, &joiner, &tokens] {
+            if !p.exists() {
+                bail!("Fichier KWS manquant : {}", p.display());
+            }
+        }
+
+        let c_enc = CString::new(encoder.to_string_lossy().as_bytes())?;
+        let c_dec = CString::new(decoder.to_string_lossy().as_bytes())?;
+        let c_join = CString::new(joiner.to_string_lossy().as_bytes())?;
+        let c_tok = CString::new(tokens.to_string_lossy().as_bytes())?;
+        let c_kw = CString::new(Self::DEFAULT_KEYWORDS_BPE)?;
+
+        let ptr = unsafe {
+            aura_kws_create(
+                c_enc.as_ptr(),
+                c_dec.as_ptr(),
+                c_join.as_ptr(),
+                c_tok.as_ptr(),
+                c_kw.as_ptr(),
+                score,
+                threshold,
+            )
+        };
+        if ptr.is_null() {
+            bail!(
+                "Impossible d'initialiser KeywordSpotter depuis {}",
+                model_dir.display()
+            );
+        }
+        Ok(Self { ptr })
+    }
+
+    /// Feeds 16 kHz mono float samples (`[-1.0, 1.0]`). Returns `Some(keyword)` on trigger.
+    pub fn feed(&mut self, samples: &[f32]) -> Option<String> {
+        if samples.is_empty() {
+            return None;
+        }
+        let mut buf = [0_u8; 256];
+        let hit = unsafe {
+            aura_kws_feed(
+                self.ptr,
+                samples.as_ptr(),
+                samples.len() as i32,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as i32,
+            )
+        };
+        if hit != 0 {
+            let c_str = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) };
+            return Some(c_str.to_string_lossy().trim().to_string());
+        }
+        None
+    }
+
+    pub fn reset(&mut self) {
+        unsafe { aura_kws_reset(self.ptr) };
+    }
+}
+
+impl Drop for WakeWordSpotter {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { aura_kws_destroy(self.ptr) };
             self.ptr = std::ptr::null_mut();
         }
     }

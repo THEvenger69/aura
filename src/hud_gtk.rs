@@ -32,6 +32,7 @@ pub struct HudController {
     cwd_popover_label: gtk4::Label,
     model_popover_btn: gtk4::Button,
     tts_popover_btn: gtk4::Button,
+    wake_popover_btn: gtk4::Button,
     mute_btn: gtk4::Button,
     panel_revealer: gtk4::Revealer,
     result_card: gtk4::Box,
@@ -239,6 +240,15 @@ impl HudController {
             });
         }
 
+        let wake_popover_btn = gtk4::Button::with_label("👂 « Hey Aura » : Activé");
+        wake_popover_btn.add_css_class("siri-pop-btn");
+        {
+            let tx = action_tx.clone();
+            wake_popover_btn.connect_clicked(move |_| {
+                let _ = tx.send(UserAction::ToggleWakeWord);
+            });
+        }
+
         let new_popover_btn = gtk4::Button::with_label("↺ Nouvelle conversation (Ctrl+N)");
         new_popover_btn.add_css_class("siri-pop-btn");
         {
@@ -253,6 +263,7 @@ impl HudController {
         pop_box.append(&cwd_popover_label);
         pop_box.append(&model_popover_btn);
         pop_box.append(&tts_popover_btn);
+        pop_box.append(&wake_popover_btn);
         pop_box.append(&new_popover_btn);
         popover.set_child(Some(&pop_box));
         menu_btn.set_popover(Some(&popover));
@@ -376,6 +387,7 @@ impl HudController {
             cwd_popover_label,
             model_popover_btn,
             tts_popover_btn,
+            wake_popover_btn,
             mute_btn,
             panel_revealer,
             result_card,
@@ -629,6 +641,7 @@ impl HudController {
                 mute_warning,
                 model_label,
                 tts_enabled,
+                wake_word_enabled,
             } => {
                 self.refresh_theme(rounding);
                 self.cwd_popover_label
@@ -639,6 +652,11 @@ impl HudController {
                     "🔊 Réponse vocale : Activée"
                 } else {
                     "🔇 Réponse vocale : Coupée"
+                });
+                self.wake_popover_btn.set_label(if wake_word_enabled {
+                    "👂 « Hey Aura » : Activé"
+                } else {
+                    "👂 « Hey Aura » : Coupé"
                 });
 
                 if let Some(warn) = mute_warning {
@@ -786,6 +804,13 @@ impl HudController {
                     "🔊 Réponse vocale : Activée"
                 } else {
                     "🔇 Réponse vocale : Coupée"
+                });
+            }
+            UiEvent::WakeWordToggled(enabled) => {
+                self.wake_popover_btn.set_label(if enabled {
+                    "👂 « Hey Aura » : Activé"
+                } else {
+                    "👂 « Hey Aura » : Coupé"
                 });
             }
             UiEvent::MuteWarning(warn) => match warn {

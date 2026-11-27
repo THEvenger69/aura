@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "sherpa-onnx/c-api/c-api.h"
 
@@ -172,4 +173,108 @@ void aura_asr_destroy(void *rec_ptr) {
             (const SherpaOnnxOfflineRecognizer *)rec_ptr
         );
     }
+}
+
+typedef struct AuraKwsHandle {
+    const SherpaOnnxKeywordSpotter *spotter;
+    const SherpaOnnxOnlineStream *stream;
+} AuraKwsHandle;
+
+void *aura_kws_create(
+    const char *encoder_path,
+    const char *decoder_path,
+    const char *joiner_path,
+    const char *tokens_path,
+    const char *keywords_buf,
+    float keywords_score,
+    float keywords_threshold
+) {
+    if (!encoder_path || !decoder_path || !joiner_path || !tokens_path || !keywords_buf) {
+        return NULL;
+    }
+    SherpaOnnxKeywordSpotterConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.feat_config.sample_rate = 16000;
+    cfg.feat_config.feature_dim = 80;
+
+    cfg.model_config.transducer.encoder = encoder_path;
+    cfg.model_config.transducer.decoder = decoder_path;
+    cfg.model_config.transducer.joiner = joiner_path;
+    cfg.model_config.tokens = tokens_path;
+    cfg.model_config.num_threads = 1;
+    cfg.model_config.provider = "cpu";
+    cfg.model_config.debug = 0;
+
+    cfg.max_active_paths = 4;
+    cfg.num_trailing_blanks = 1;
+    cfg.keywords_score = keywords_score;
+    cfg.keywords_threshold = keywords_threshold;
+    cfg.keywords_buf = keywords_buf;
+    cfg.keywords_buf_size = (int32_t)strlen(keywords_buf);
+
+    const SherpaOnnxKeywordSpotter *spotter = SherpaOnnxCreateKeywordSpotter(&cfg);
+    if (!spotter) {
+        return NULL;
+    }
+    const SherpaOnnxOnlineStream *stream = SherpaOnnxCreateKeywordStream(spotter);
+    if (!stream) {
+        SherpaOnnxDestroyKeywordSpotter(spotter);
+        return NULL;
+    }
+
+    AuraKwsHandle *h = (AuraKwsHandle *)malloc(sizeof(AuraKwsHandle));
+    if (!h) {
+        SherpaOnnxDestroyOnlineStream(stream);
+        SherpaOnnxDestroyKeywordSpotter(spotter);
+        return NULL;
+    }
+    h->spotter = spotter;
+    h->stream = stream;
+    return (void *)h;
+}
+
+int32_t aura_kws_feed(
+    void *kws_ptr,
+    const float *samples,
+    int32_t n,
+    char *out_buf,
+    int32_t out_cap
+) {
+    if (!kws_ptr || !samples || n <= 0) {
+        return 0;
+    }
+    AuraKwsHandle *h = (AuraKwsHandle *)kws_ptr;
+    SherpaOnnxOnlineStreamAcceptWaveform(h->stream, 16000, samples, n);
+    while (SherpaOnnxIsKeywordStreamReady(h->spotter, h->stream)) {
+        SherpaOnnxDecodeKeywordStream(h->spotter, h->stream);
+    }
+
+    const SherpaOnnxKeywordResult *r = SherpaOnnxGetKeywordResult(h->spotter, h->stream);
+    int32_t hit = 0;
+    if (r && r->keyword && r->keyword[0] != '\0') {
+        hit = 1;
+        if (out_buf && out_cap > 1) {
+            strncpy(out_buf, r->keyword, (size_t)(out_cap - 1));
+            out_buf[out_cap - 1] = '\0';
+        }
+        SherpaOnnxResetKeywordStream(h->spotter, h->stream);
+    }
+    if (r) {
+        SherpaOnnxDestroyKeywordResult(r);
+    }
+    return hit;
+}
+
+void aura_kws_reset(void *kws_ptr) {
+    if (!kws_ptr) return;
+    AuraKwsHandle *h = (AuraKwsHandle *)kws_ptr;
+    SherpaOnnxResetKeywordStream(h->spotter, h->stream);
+}
+
+void aura_kws_destroy(void *kws_ptr) {
+    if (!kws_ptr) return;
+    AuraKwsHandle *h = (AuraKwsHandle *)kws_ptr;
+    SherpaOnnxDestroyOnlineStream(h->stream);
+    SherpaOnnxDestroyKeywordSpotter(h->spotter);
+    free(h);
 }

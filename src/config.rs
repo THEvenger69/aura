@@ -17,6 +17,17 @@ pub struct AuraConfig {
     pub vad_rms_threshold: f32,
     pub stt: SttConfig,
     pub tts: TtsConfig,
+    pub wake_word: WakeWordConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WakeWordConfig {
+    /// Enable hands-free "Hey Aura" / "Dis Aura" wake-word detection
+    pub enabled: bool,
+    pub model_dir: PathBuf,
+    pub keywords_score: f32,
+    pub keywords_threshold: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +97,20 @@ impl Default for TtsConfig {
     }
 }
 
+impl Default for WakeWordConfig {
+    fn default() -> Self {
+        let data_dir = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("aura");
+        Self {
+            enabled: true,
+            model_dir: data_dir.join("models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"),
+            keywords_score: 1.6,
+            keywords_threshold: 0.25,
+        }
+    }
+}
+
 impl Default for AuraConfig {
     fn default() -> Self {
         Self {
@@ -96,6 +121,7 @@ impl Default for AuraConfig {
             vad_rms_threshold: 0.008,
             stt: SttConfig::default(),
             tts: TtsConfig::default(),
+            wake_word: WakeWordConfig::default(),
         }
     }
 }
