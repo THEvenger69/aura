@@ -121,7 +121,7 @@ pub async fn capture_and_transcribe_live(
     auto_vad: bool,
 ) -> Result<StreamingVoiceOutcome> {
     let mut child = Command::new("pw-record")
-        .args(["--format=s16", "--rate=16000", "--channels=1", "-"])
+        .args(["--raw", "--format=s16", "--rate=16000", "--channels=1", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
