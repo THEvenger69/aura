@@ -226,6 +226,17 @@ impl TtsController {
                 }
                 speaking_flag.store(true, Ordering::Relaxed);
 
+                if use_piper && warm_pipes.is_none() {
+                    warm_pipes = spawn_warm_piper(
+                        &tts_cfg.piper_bin,
+                        &tts_cfg.voice_model,
+                        tts_cfg.length_scale,
+                        &active_piper,
+                    )
+                    .await
+                    .ok();
+                }
+
                 if let Some((ref mut p_in, ref mut p_out)) = warm_pipes {
                     if play_via_warm_piper(&sentence, p_in, p_out, &active_player, &ui_tx)
                         .await
@@ -318,7 +329,7 @@ async fn play_via_warm_piper(
     p_in.flush().await?;
 
     let mut pw = Command::new("pw-play")
-        .args(["--format=s16", "--rate=22050", "--channels=1", "-"])
+        .args(["--raw", "--format=s16", "--rate=22050", "--channels=1", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
