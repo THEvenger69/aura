@@ -54,18 +54,22 @@ Item {
       var cy = h * 0.5
       var a = orb.smoothedAudio
       var t = orb.phase
-      var baseR = Math.min(w, h) * (0.37 + a * 0.065)
+      var maxR = Math.min(w, h) * 0.495
+      var baseR = Math.min(w, h) * (0.31 + a * 0.042)
 
-      // 1. Voice-reactive outer RGB bloom halo
-      var haloR = baseR * (1.42 + a * 0.35)
-      var haloGrad = ctx.createRadialGradient(cx, cy, baseR * 0.45, cx, cy, haloR)
+      // 1. Voice-reactive outer RGB bloom halo — strictly contained inside maxR
+      // so it always fades to 0 alpha well before the square canvas bounds!
+      var haloR = Math.min(maxR, baseR * (1.36 + a * 0.20))
+      var haloGrad = ctx.createRadialGradient(cx, cy, baseR * 0.55, cx, cy, haloR)
       if (orb.isLocal) {
-        haloGrad.addColorStop(0.0, "rgba(16, 220, 165, " + (0.36 + a * 0.32).toFixed(3) + ")")
-        haloGrad.addColorStop(0.55, "rgba(6, 200, 255, " + (0.16 + a * 0.20).toFixed(3) + ")")
+        haloGrad.addColorStop(0.0, "rgba(16, 220, 165, " + (0.34 + a * 0.30).toFixed(3) + ")")
+        haloGrad.addColorStop(0.55, "rgba(6, 200, 255, " + (0.14 + a * 0.16).toFixed(3) + ")")
+        haloGrad.addColorStop(0.92, "rgba(6, 200, 255, 0.0)")
         haloGrad.addColorStop(1.0, "rgba(6, 200, 255, 0.0)")
       } else {
-        haloGrad.addColorStop(0.0, "rgba(148, 72, 255, " + (0.38 + a * 0.35).toFixed(3) + ")")
-        haloGrad.addColorStop(0.5, "rgba(56, 210, 255, " + (0.18 + a * 0.22).toFixed(3) + ")")
+        haloGrad.addColorStop(0.0, "rgba(148, 72, 255, " + (0.36 + a * 0.32).toFixed(3) + ")")
+        haloGrad.addColorStop(0.52, "rgba(56, 210, 255, " + (0.15 + a * 0.18).toFixed(3) + ")")
+        haloGrad.addColorStop(0.92, "rgba(244, 63, 142, 0.0)")
         haloGrad.addColorStop(1.0, "rgba(244, 63, 142, 0.0)")
       }
       ctx.fillStyle = haloGrad

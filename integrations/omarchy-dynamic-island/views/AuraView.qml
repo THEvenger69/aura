@@ -70,8 +70,8 @@ Item {
       SiriOrb {
         id: siriSphere
         anchors.centerIn: parent
-        width: island.s(96)
-        height: island.s(96)
+        width: island.s(118)
+        height: island.s(118)
         audioLevel: aura ? aura.audioLevel : 0.0
         mode: aura ? aura.mode : "listening"
         isLocal: aura ? aura.isLocal : false
