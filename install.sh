@@ -95,15 +95,26 @@ elif [[ -f "$HYPR_DIR/hyprland.conf" ]]; then
   echo '    layerrule = blur, ^aura-hud$'
 fi
 
-# 6. Reload Hyprland & start warm daemon if inside an active Wayland session
+# 6. Integrate Aura into omarchy-dynamic-island (if installed)
+if [[ -f "$REPO_DIR/integrations/omarchy-dynamic-island/apply_island_patch.py" ]]; then
+  python3 "$REPO_DIR/integrations/omarchy-dynamic-island/apply_island_patch.py"
+fi
+
+# 7. Reload Hyprland, restart Omarchy shell, and start warm daemon if inside an active Wayland session
 if command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
   hyprctl reload >/dev/null 2>&1 || true
+  if command -v omarchy-restart-shell >/dev/null 2>&1 && [[ -d "${HOME}/.config/omarchy/plugins/omarchy-dynamic-island" ]]; then
+    omarchy-restart-shell >/dev/null 2>&1 || true
+  fi
   "$BIN_DIR/aura" quit >/dev/null 2>&1 || true
-  sleep 0.2
+  sleep 0.3
   nohup "$BIN_DIR/aura" daemon >/dev/null 2>&1 &
-  echo "==> Hyprland rechargé et démon Aura démarré."
+  echo "==> Hyprland rechargé, omarchy-shell actualisé et démon Aura démarré."
 fi
 
 echo ""
-echo "Installation terminée ! Utilisez SUPER + Z (vocal) ou SUPER + ALT + A (écrit)."
-echo "Pour l'escalade IA, assurez-vous d'être authentifié sur Antigravity CLI ('agy')."
+echo "Installation complète terminée !"
+echo "  • Voix / dictée : SUPER + Z  (ou dites « Hey Aura » / « Hey ora »)"
+echo "  • Saisie écrite : SUPER + ALT + A"
+echo "  • Switch réponses : bouton « Îlot / Dessous » dans omarchy-dynamic-island"
+echo "  • Pour l'escalade IA, assurez-vous d'être authentifié sur Antigravity CLI ('agy')."

@@ -76,6 +76,27 @@ pub enum LocalAction {
     LaunchDiscord,
     LaunchSpotify,
     LaunchSignal,
+    LaunchAntigravity,
+    LaunchBtop,
+    LaunchObs,
+    LaunchDeezer,
+    LaunchDesktopApp {
+        desktop_id: String,
+        display_name: String,
+    },
+
+    // Basic Linux & System commands (zero AI)
+    NetworkIpStatus,
+    UptimeStatus,
+    TopProcesses,
+    PingTest,
+    ClipboardShow,
+    EmptyTrash,
+    OpenFolder(String),
+    SystemUpdate,
+    SuspendSystem,
+    RebootSystem,
+    PoweroffSystem,
 
     LockScreen,
 }
@@ -97,6 +118,9 @@ impl LocalAction {
                 | Self::ScanQr
                 | Self::ThemeSwitcher
                 | Self::LockScreen
+                | Self::SuspendSystem
+                | Self::RebootSystem
+                | Self::PoweroffSystem
                 | Self::WindowClose
                 | Self::WindowFullscreen
         )
@@ -463,11 +487,136 @@ pub fn try_match_intent(raw_prompt: &str) -> Option<LocalAction> {
             "discord" => return Some(LocalAction::LaunchDiscord),
             "spotify" => return Some(LocalAction::LaunchSpotify),
             "signal" => return Some(LocalAction::LaunchSignal),
+            "antigravity" | "agy" => return Some(LocalAction::LaunchAntigravity),
+            "btop" | "htop" | "moniteur système" | "moniteur systeme" => {
+                return Some(LocalAction::LaunchBtop);
+            }
+            "obs" | "obs studio" => return Some(LocalAction::LaunchObs),
+            "deezer" => return Some(LocalAction::LaunchDeezer),
+            "téléchargements" | "telechargements" | "downloads" => {
+                return Some(LocalAction::OpenFolder("Downloads".to_string()));
+            }
+            "documents" => return Some(LocalAction::OpenFolder("Documents".to_string())),
+            "images" | "photos" | "pictures" => {
+                return Some(LocalAction::OpenFolder("Pictures".to_string()));
+            }
+            "bureau" | "desktop" => return Some(LocalAction::OpenFolder("Desktop".to_string())),
+            "projets" | "work" => return Some(LocalAction::OpenFolder("Work".to_string())),
+            "dossier personnel" | "home" => return Some(LocalAction::OpenFolder(String::new())),
+            other if !other.is_empty() => {
+                if let Some((desktop_id, display_name)) = find_installed_desktop_app(other) {
+                    return Some(LocalAction::LaunchDesktopApp {
+                        desktop_id,
+                        display_name,
+                    });
+                }
+            }
             _ => {}
         }
     }
 
-    // 13. Lock Screen
+    // 13. Basic Linux commands (IP, uptime, top processes, ping, clipboard, trash, updates, power)
+    if contains_any(
+        &cleaned,
+        &[
+            "adresse ip",
+            "mon ip",
+            "ip locale",
+            "ip publique",
+            "ifconfig",
+            "ip addr",
+        ],
+    ) || cleaned == "ip"
+    {
+        return Some(LocalAction::NetworkIpStatus);
+    }
+    if contains_any(
+        &cleaned,
+        &[
+            "uptime",
+            "depuis combien de temps",
+            "temps d'allumage",
+            "version du noyau",
+            "version linux",
+            "uname",
+        ],
+    ) {
+        return Some(LocalAction::UptimeStatus);
+    }
+    if contains_any(
+        &cleaned,
+        &[
+            "processus",
+            "qu'est-ce qui consomme",
+            "qui consomme",
+            "top cpu",
+            "top ram",
+        ],
+    ) {
+        return Some(LocalAction::TopProcesses);
+    }
+    if contains_any(&cleaned, &["ping", "teste internet", "test internet", "test connexion", "latence"]) {
+        return Some(LocalAction::PingTest);
+    }
+    if contains_any(&cleaned, &["presse-papiers", "presse papiers", "clipboard", "qu'est-ce que j'ai copié"]) {
+        return Some(LocalAction::ClipboardShow);
+    }
+    if contains_any(&cleaned, &["vide la corbeille", "vider la corbeille", "nettoie la corbeille"]) {
+        return Some(LocalAction::EmptyTrash);
+    }
+    if contains_any(
+        &cleaned,
+        &[
+            "mets à jour le système",
+            "mettre à jour le système",
+            "mise à jour système",
+            "mise à jour linux",
+            "mises à jour",
+            "pacman -syu",
+            "omarchy update",
+        ],
+    ) {
+        return Some(LocalAction::SystemUpdate);
+    }
+    if matches_any(
+        &cleaned,
+        &[
+            "mets en veille",
+            "mets le pc en veille",
+            "mets l'ordinateur en veille",
+            "veille",
+            "suspend",
+            "mise en veille",
+        ],
+    ) {
+        return Some(LocalAction::SuspendSystem);
+    }
+    if matches_any(
+        &cleaned,
+        &[
+            "redémarre le pc",
+            "redémarre l'ordinateur",
+            "redémarre le système",
+            "reboot",
+        ],
+    ) {
+        return Some(LocalAction::RebootSystem);
+    }
+    if matches_any(
+        &cleaned,
+        &[
+            "éteins le pc",
+            "éteins l'ordinateur",
+            "arrête le pc",
+            "arrête l'ordinateur",
+            "poweroff",
+            "shutdown",
+        ],
+    ) {
+        return Some(LocalAction::PoweroffSystem);
+    }
+
+    // 14. Lock Screen
     if matches_any(
         &cleaned,
         &[
@@ -1143,6 +1292,187 @@ pub async fn execute_local_action(action: LocalAction) -> Result<LocalExecOutcom
             spawn_detached("omarchy", &["launch", "signal"]);
             Ok(launch_outcome("Signal"))
         }
+        LocalAction::LaunchAntigravity => {
+            spawn_detached("gtk-launch", &["antigravity"]);
+            Ok(launch_outcome("Antigravity"))
+        }
+        LocalAction::LaunchBtop => {
+            spawn_detached("gtk-launch", &["btop"]);
+            Ok(launch_outcome("btop"))
+        }
+        LocalAction::LaunchObs => {
+            spawn_detached("gtk-launch", &["com.obsproject.Studio"]);
+            Ok(launch_outcome("OBS Studio"))
+        }
+        LocalAction::LaunchDeezer => {
+            spawn_detached("gtk-launch", &["Deezer"]);
+            Ok(launch_outcome("Deezer"))
+        }
+        LocalAction::LaunchDesktopApp {
+            desktop_id,
+            display_name,
+        } => {
+            spawn_detached("gtk-launch", &[&desktop_id]);
+            Ok(launch_outcome(&display_name))
+        }
+
+        LocalAction::NetworkIpStatus => {
+            let out = Command::new("sh")
+                .args([
+                    "-c",
+                    "ip -4 -o addr show scope global 2>/dev/null | awk '{print $2 \": \" $4}' | head -n 4",
+                ])
+                .output()
+                .await?;
+            let lines = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let display = if lines.is_empty() {
+                "🌐 Aucune adresse IPv4 active détectée.".to_string()
+            } else {
+                format!("🌐 Adresses IP actives :\n{lines}")
+            };
+            Ok(LocalExecOutcome {
+                display_text: display,
+                speech_text: Some(if lines.is_empty() {
+                    "Aucune adresse IP active détectée.".to_string()
+                } else {
+                    "Voici vos adresses IP locales.".to_string()
+                }),
+                hide_hud_after: false,
+            })
+        }
+        LocalAction::UptimeStatus => {
+            let up = Command::new("uptime").arg("-p").output().await?;
+            let kern = Command::new("uname").arg("-r").output().await?;
+            let up_s = String::from_utf8_lossy(&up.stdout).trim().to_string();
+            let kern_s = String::from_utf8_lossy(&kern.stdout).trim().to_string();
+            Ok(LocalExecOutcome {
+                display_text: format!("⏱️ {up_s}\n🐧 Noyau Linux {kern_s}"),
+                speech_text: Some(format!("Système actif : {up_s}.")),
+                hide_hud_after: false,
+            })
+        }
+        LocalAction::TopProcesses => {
+            let out = Command::new("sh")
+                .args([
+                    "-c",
+                    "ps -eo comm,%cpu,%mem --sort=-%cpu --no-headers 2>/dev/null | head -n 5 | awk '{printf \"• %-16s CPU %4s%% · RAM %4s%%\\n\", $1, $2, $3}'",
+                ])
+                .output()
+                .await?;
+            let body = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(LocalExecOutcome {
+                display_text: format!("📊 Top processus (CPU) :\n{body}"),
+                speech_text: Some("Voici les cinq processus les plus gourmands.".to_string()),
+                hide_hud_after: false,
+            })
+        }
+        LocalAction::PingTest => {
+            let out = Command::new("ping")
+                .args(["-c", "1", "-W", "2", "1.1.1.1"])
+                .output()
+                .await?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if out.status.success() {
+                let rtt = stdout
+                    .split("time=")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                    .unwrap_or("ok");
+                Ok(LocalExecOutcome {
+                    display_text: format!("🟢 Connexion Internet active (ping 1.1.1.1 : {rtt} ms)."),
+                    speech_text: Some(format!("Connexion active, latence {rtt} millisecondes.")),
+                    hide_hud_after: false,
+                })
+            } else {
+                Ok(LocalExecOutcome {
+                    display_text: "🔴 Aucune réponse de 1.1.1.1 (hors ligne ou réseau lent).".to_string(),
+                    speech_text: Some("Connexion Internet indisponible.".to_string()),
+                    hide_hud_after: false,
+                })
+            }
+        }
+        LocalAction::ClipboardShow => {
+            let out = Command::new("wl-paste")
+                .args(["--no-newline", "--type", "text"])
+                .output()
+                .await?;
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let preview: String = txt.chars().take(240).collect();
+            Ok(LocalExecOutcome {
+                display_text: if preview.is_empty() {
+                    "📋 Le presse-papiers texte est vide.".to_string()
+                } else {
+                    format!("📋 Presse-papiers :\n{preview}")
+                },
+                speech_text: None,
+                hide_hud_after: false,
+            })
+        }
+        LocalAction::EmptyTrash => {
+            let status = Command::new("gio").args(["trash", "--empty"]).status().await;
+            let ok = status.map(|s| s.success()).unwrap_or(false);
+            Ok(LocalExecOutcome {
+                display_text: if ok {
+                    "🗑️ Corbeille vidée.".to_string()
+                } else {
+                    "⚠️ Impossible de vider la corbeille (gio manquant).".to_string()
+                },
+                speech_text: Some(if ok {
+                    "Corbeille vidée.".to_string()
+                } else {
+                    "Impossible de vider la corbeille.".to_string()
+                }),
+                hide_hud_after: false,
+            })
+        }
+        LocalAction::OpenFolder(subdir) => {
+            let base = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+            let target = if subdir.is_empty() {
+                base
+            } else {
+                base.join(&subdir)
+            };
+            let path_str = target.to_string_lossy().to_string();
+            spawn_detached("xdg-open", &[&path_str]);
+            let label = if subdir.is_empty() { "dossier personnel" } else { &subdir };
+            Ok(LocalExecOutcome {
+                display_text: format!("📁 Ouverture de {label}."),
+                speech_text: Some(format!("J'ouvre {label}.")),
+                hide_hud_after: true,
+            })
+        }
+        LocalAction::SystemUpdate => {
+            spawn_detached("omarchy", &["launch", "terminal", "-e", "omarchy-update"]);
+            Ok(LocalExecOutcome {
+                display_text: "⬆️ Mise à jour système lancée dans un terminal.".to_string(),
+                speech_text: Some("Je lance la mise à jour du système.".to_string()),
+                hide_hud_after: true,
+            })
+        }
+        LocalAction::SuspendSystem => {
+            spawn_detached("systemctl", &["suspend"]);
+            Ok(LocalExecOutcome {
+                display_text: "💤 Mise en veille…".to_string(),
+                speech_text: None,
+                hide_hud_after: true,
+            })
+        }
+        LocalAction::RebootSystem => {
+            spawn_detached("systemctl", &["reboot"]);
+            Ok(LocalExecOutcome {
+                display_text: "🔄 Redémarrage du système…".to_string(),
+                speech_text: None,
+                hide_hud_after: true,
+            })
+        }
+        LocalAction::PoweroffSystem => {
+            spawn_detached("systemctl", &["poweroff"]);
+            Ok(LocalExecOutcome {
+                display_text: "⏻ Extinction du système…".to_string(),
+                speech_text: None,
+                hide_hud_after: true,
+            })
+        }
 
         LocalAction::LockScreen => {
             spawn_detached("omarchy", &["system", "lock"]);
@@ -1170,6 +1500,90 @@ fn spawn_detached(prog: &str, args: &[&str]) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+/// Scans standard XDG `.desktop` directories to launch any installed application without AI.
+pub fn find_installed_desktop_app(query: &str) -> Option<(String, String)> {
+    let q = query.trim().to_lowercase();
+    if q.len() < 2 {
+        return None;
+    }
+
+    let mut dirs_to_scan = Vec::new();
+    if let Some(data_local) = dirs::data_local_dir() {
+        dirs_to_scan.push(data_local.join("applications"));
+    }
+    dirs_to_scan.push(std::path::PathBuf::from("/usr/share/applications"));
+
+    let mut best: Option<(u8, String, String)> = None; // (score: lower is better, desktop_id, display_name)
+
+    for dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+
+            let mut in_desktop_entry = false;
+            let mut name = String::new();
+            let mut generic = String::new();
+            let mut no_display = false;
+            for line in content.lines() {
+                let l = line.trim();
+                if l.starts_with('[') {
+                    in_desktop_entry = l == "[Desktop Entry]";
+                    continue;
+                }
+                if !in_desktop_entry {
+                    continue;
+                }
+                if let Some(v) = l.strip_prefix("Name=") && name.is_empty() {
+                    name = v.trim().to_string();
+                } else if let Some(v) = l.strip_prefix("GenericName=") && generic.is_empty() {
+                    generic = v.trim().to_string();
+                } else if l.eq_ignore_ascii_case("NoDisplay=true") || l.eq_ignore_ascii_case("Hidden=true") {
+                    no_display = true;
+                }
+            }
+            if no_display || name.is_empty() {
+                continue;
+            }
+
+            let name_l = name.to_lowercase();
+            let stem_l = stem.to_lowercase();
+            let generic_l = generic.to_lowercase();
+
+            let score = if name_l == q || stem_l == q {
+                0
+            } else if name_l.starts_with(&q) || stem_l.ends_with(&format!(".{q}")) {
+                1
+            } else if name_l.contains(&q) || stem_l.contains(&q) {
+                2
+            } else if !generic_l.is_empty() && generic_l.contains(&q) {
+                3
+            } else {
+                continue;
+            };
+
+            if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
+                best = Some((score, stem.to_string(), name));
+                if score == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    best.map(|(_, id, name)| (id, name))
 }
 
 async fn read_sink_volume_pct() -> Option<u32> {
@@ -1646,6 +2060,26 @@ mod tests {
         );
         assert_eq!(try_match_intent("Ouvre Zen"), Some(LocalAction::LaunchZen));
         assert_eq!(try_match_intent("Ouvre un terminal"), Some(LocalAction::LaunchTerminal));
+        assert_eq!(try_match_intent("Ouvre btop"), Some(LocalAction::LaunchBtop));
+        assert_eq!(try_match_intent("Ouvre OBS"), Some(LocalAction::LaunchObs));
+        assert_eq!(
+            try_match_intent("Ouvre les téléchargements"),
+            Some(LocalAction::OpenFolder("Downloads".to_string()))
+        );
+        assert_eq!(
+            try_match_intent("Quelle est mon adresse ip ?"),
+            Some(LocalAction::NetworkIpStatus)
+        );
+        assert_eq!(try_match_intent("uptime"), Some(LocalAction::UptimeStatus));
+        assert_eq!(
+            try_match_intent("Quels sont les processus les plus gourmands ?"),
+            Some(LocalAction::TopProcesses)
+        );
+        assert_eq!(try_match_intent("Ping"), Some(LocalAction::PingTest));
+        assert_eq!(
+            try_match_intent("Mets le pc en veille"),
+            Some(LocalAction::SuspendSystem)
+        );
         assert_eq!(
             try_match_intent("Combien font 24 fois 15 ?"),
             Some(LocalAction::Calculate {

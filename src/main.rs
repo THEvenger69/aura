@@ -752,7 +752,17 @@ async fn handle_ipc_command(
 }
 
 fn parse_local_action_key(key: &str) -> Option<LocalAction> {
-    match key.trim().to_lowercase().as_str() {
+    let trimmed = key.trim();
+    if let Some(app_id) = trimmed.strip_prefix("app:") {
+        let id = app_id.trim();
+        if !id.is_empty() {
+            return Some(LocalAction::LaunchDesktopApp {
+                desktop_id: id.to_string(),
+                display_name: id.to_string(),
+            });
+        }
+    }
+    match trimmed.to_lowercase().as_str() {
         "vol-up" | "volume-up" => Some(LocalAction::VolumeUp),
         "vol-down" | "volume-down" => Some(LocalAction::VolumeDown),
         "mute" => Some(LocalAction::MuteToggle),
@@ -765,7 +775,19 @@ fn parse_local_action_key(key: &str) -> Option<LocalAction> {
         "time" => Some(LocalAction::TimeNow),
         "date" => Some(LocalAction::DateToday),
         "battery" => Some(LocalAction::BatteryStatus),
+        "disk" => Some(LocalAction::DiskStatus),
+        "ram" | "cpu" | "memory" => Some(LocalAction::MemoryCpuStatus),
         "system" => Some(LocalAction::SystemSummary),
+        "ip" | "network" => Some(LocalAction::NetworkIpStatus),
+        "uptime" => Some(LocalAction::UptimeStatus),
+        "top" | "processes" => Some(LocalAction::TopProcesses),
+        "ping" => Some(LocalAction::PingTest),
+        "clipboard" => Some(LocalAction::ClipboardShow),
+        "trash" => Some(LocalAction::EmptyTrash),
+        "update" => Some(LocalAction::SystemUpdate),
+        "downloads" => Some(LocalAction::OpenFolder("Downloads".to_string())),
+        "documents" => Some(LocalAction::OpenFolder("Documents".to_string())),
+        "work" => Some(LocalAction::OpenFolder("Work".to_string())),
         "nightlight" => Some(LocalAction::NightlightToggle),
         "dnd" => Some(LocalAction::DoNotDisturbToggle),
         "wallpaper" => Some(LocalAction::WallpaperNext),
@@ -774,7 +796,20 @@ fn parse_local_action_key(key: &str) -> Option<LocalAction> {
         "ocr" => Some(LocalAction::OcrScreen),
         "terminal" => Some(LocalAction::LaunchTerminal),
         "browser" => Some(LocalAction::LaunchBrowser),
+        "firefox" => Some(LocalAction::LaunchFirefox),
+        "chromium" => Some(LocalAction::LaunchChromium),
         "files" => Some(LocalAction::LaunchFiles),
+        "code" | "vscode" => Some(LocalAction::LaunchCode),
+        "antigravity" => Some(LocalAction::LaunchAntigravity),
+        "discord" => Some(LocalAction::LaunchDiscord),
+        "deezer" => Some(LocalAction::LaunchDeezer),
+        "spotify" => Some(LocalAction::LaunchSpotify),
+        "obsidian" => Some(LocalAction::LaunchObsidian),
+        "btop" => Some(LocalAction::LaunchBtop),
+        "obs" => Some(LocalAction::LaunchObs),
+        "suspend" => Some(LocalAction::SuspendSystem),
+        "reboot" => Some(LocalAction::RebootSystem),
+        "poweroff" => Some(LocalAction::PoweroffSystem),
         "lock" => Some(LocalAction::LockScreen),
         _ => None,
     }
