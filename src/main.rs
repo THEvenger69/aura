@@ -363,7 +363,7 @@ impl IslandStatePublisher {
             UiEvent::AudioLevel(level) => {
                 self.audio_level = level.clamp(0.0, 1.0);
                 immediate = false;
-                if self.last_audio_flush.elapsed() >= Duration::from_millis(55) {
+                if self.last_audio_flush.elapsed() >= Duration::from_millis(24) {
                     self.last_audio_flush = Instant::now();
                     self.flush_now();
                 }

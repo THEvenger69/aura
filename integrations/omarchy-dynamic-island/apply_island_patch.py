@@ -44,8 +44,10 @@ def main() -> int:
     (island_dir / "sources").mkdir(parents=True, exist_ok=True)
     (island_dir / "views").mkdir(parents=True, exist_ok=True)
     shutil.copy2(script_dir / "sources/Aura.qml", island_dir / "sources/Aura.qml")
+    shutil.copy2(script_dir / "views/SiriOrb.qml", island_dir / "views/SiriOrb.qml")
     shutil.copy2(script_dir / "views/AuraView.qml", island_dir / "views/AuraView.qml")
     shutil.copy2(script_dir / "views/AuraResponseIsland.qml", island_dir / "views/AuraResponseIsland.qml")
+    shutil.copy2(script_dir / "views/AuraSettingsExpanded.qml", island_dir / "views/AuraSettingsExpanded.qml")
 
     # 2. Patch IslandModel.js idempotently
     model_js = island_dir / "IslandModel.js"

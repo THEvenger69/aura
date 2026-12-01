@@ -70,10 +70,10 @@ Scope {
     onLoaded: root.applyRaw(text())
   }
 
-  // Lightweight fallback refresh while Aura is visible so tmpfs atomic renames
-  // never miss rapid audio-level or token-streaming updates.
+  // High-frequency refresh while Aura is visible so the Siri orb reacts
+  // smoothly in real time to every syllable of the user's voice.
   Timer {
-    interval: 85
+    interval: 30
     repeat: true
     running: root.visible
     onTriggered: stateFile.reload()
