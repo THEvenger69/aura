@@ -1159,7 +1159,7 @@ async fn run_agent_turn_inner(state: Arc<Mutex<DaemonState>>, prompt: String) {
         let _ = st.ui_tx.send(UiEvent::TranscriptReady(prompt.clone()));
         let _ = st.ui_tx.send(UiEvent::SetMode {
             mode: VisualMode::Thinking,
-            status_text: "✨ Escalade vers Gemini 4 Hydrogen…".to_string(),
+            status_text: "Réflexion…".to_string(),
         });
         (
             st.cfg.clone(),
@@ -1243,7 +1243,7 @@ async fn run_agent_turn_inner(state: Arc<Mutex<DaemonState>>, prompt: String) {
     let run_res = agy
         .lock()
         .await
-        .run_turn(&prompt, &cfg.model, &ctx.cwd, &ctx.window_title, ev_tx)
+        .run_turn(&prompt, &cfg, &ctx.cwd, &ctx.window_title, ev_tx)
         .await;
 
     let _ = stream_pump.await;

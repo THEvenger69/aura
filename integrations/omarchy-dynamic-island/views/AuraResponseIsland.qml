@@ -16,7 +16,7 @@ Item {
     && island.auraResponseMode === "below"
     && aura.hasResponse)
 
-  readonly property real targetW: island ? island.s(440) : 440
+  readonly property real targetW: island ? island.s(340) : 340
   readonly property real bodyH: Math.max(island ? island.s(26) : 26,
     Math.min(island ? island.s(210) : 210, bodyText.implicitHeight + (island ? island.s(4) : 4)))
   readonly property real targetH: active

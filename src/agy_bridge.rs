@@ -1,12 +1,13 @@
+use crate::config::AuraConfig;
 use anyhow::{Context, Result, bail};
+use reqwest::Client;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use std::path::Path;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum AgyStreamEvent {
     ToolActive { badge: String },
     ToolDone,
@@ -15,276 +16,267 @@ pub enum AgyStreamEvent {
     Error(String),
 }
 
-struct WarmAgyProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout_lines: Lines<BufReader<ChildStdout>>,
-    model: String,
-    workspace_dir: PathBuf,
-    turns_sent: usize,
+#[derive(Debug, Clone)]
+struct ChatTurn {
+    role: &'static str, // "user" | "model"
+    text: String,
 }
 
-/// Persistent warm-session bridge over `agy --input-format stream-json --output-format stream-json`.
-/// Preserves multi-turn context, prompt cache, and full Antigravity agent tools (file edit, web search, bash).
+/// Direct streaming API client (Google Gemini API or OpenAI-compatible endpoint) using an API key.
+/// Preserves multi-turn conversation history in memory and streams SSE deltas in real time.
 pub struct AgyBridge {
-    proc: Option<WarmAgyProcess>,
+    client: Client,
+    history: Vec<ChatTurn>,
 }
 
 impl AgyBridge {
     pub fn new() -> Self {
-        Self { proc: None }
-    }
-
-    fn resolve_agy_bin() -> PathBuf {
-        if let Some(home) = dirs::home_dir() {
-            let local_agy = home.join(".local/bin/agy");
-            if local_agy.exists() {
-                return local_agy;
-            }
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            client,
+            history: Vec::new(),
         }
-        PathBuf::from("agy")
     }
 
-    fn is_compatible_and_alive(&mut self, model: &str, cwd: &Path) -> bool {
-        if let Some(p) = &mut self.proc {
-            if p.model != model || p.workspace_dir != cwd {
-                return false;
-            }
-            if matches!(p.child.try_wait(), Ok(None)) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Pre-warms `agy` right when Aura opens so startup latency overlaps with user speech/typing.
-    pub async fn warm_up(&mut self, model: &str, cwd: &Path) -> Result<()> {
-        if self.is_compatible_and_alive(model, cwd) {
-            return Ok(());
-        }
-        self.reset().await;
-
-        let agy_bin = Self::resolve_agy_bin();
-        let mut cmd = Command::new(&agy_bin);
-        cmd.current_dir(cwd)
-            .args([
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--model",
-                model,
-                "--dangerously-skip-permissions",
-                "--add-dir",
-                &cwd.to_string_lossy(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Impossible de lancer Antigravity CLI ({})", agy_bin.display()))?;
-
-        let stdin = child.stdin.take().context("stdin agy indisponible")?;
-        let stdout = child.stdout.take().context("stdout agy indisponible")?;
-        let stdout_lines = BufReader::new(stdout).lines();
-
-        self.proc = Some(WarmAgyProcess {
-            child,
-            stdin,
-            stdout_lines,
-            model: model.to_string(),
-            workspace_dir: cwd.to_path_buf(),
-            turns_sent: 0,
-        });
-        Ok(())
-    }
-
-    /// Sends a user prompt to Gemini 4 Hydrogen and streams back tool updates & text deltas in real time.
+    /// Sends a user prompt via API key and streams back text deltas in real time.
     pub async fn run_turn(
         &mut self,
         user_prompt: &str,
-        model: &str,
+        cfg: &AuraConfig,
         cwd: &Path,
         window_title: &str,
         event_tx: mpsc::UnboundedSender<AgyStreamEvent>,
     ) -> Result<()> {
-        self.warm_up(model, cwd).await?;
-        let proc = self.proc.as_mut().context("Session agy non initialisée")?;
-
-        let effective_prompt = if proc.turns_sent == 0 {
-            let win_ctx = if window_title.is_empty() {
-                String::new()
-            } else {
-                format!(" | Fenêtre active : « {} »", window_title)
-            };
-            format!(
-                "[Contexte Assistant Aura sur Omarchy/Hyprland — Réponds en français de façon claire, naturelle et concise (ta réponse est à la fois affichée et lue à voix haute). Utilise librement tes outils d'agent (édition/lecture de fichiers, commandes shell, recherche web) dès que c'est pertinent. Répertoire actif : `{}`{}]\n\n{}",
-                cwd.display(),
-                win_ctx,
-                user_prompt
-            )
-        } else {
-            user_prompt.to_string()
+        let Some(api_key) = cfg.api.resolve_key() else {
+            bail!(
+                "Clé API manquante : définissez {} ou renseignez api.api_key dans ~/.config/aura/config.toml (ou créez ~/.config/aura/api_key).",
+                cfg.api.api_key_env
+            );
         };
 
-        let payload = format!(
-            "{}\n",
-            json!({
-                "event": "user",
-                "message": { "content": effective_prompt }
-            })
+        let win_ctx = if window_title.is_empty() {
+            String::new()
+        } else {
+            format!(" Fenêtre active : « {} ».", window_title)
+        };
+        let system_prompt = format!(
+            "Tu es Aura, un assistant vocal et écrit fluide sur Linux (Omarchy/Hyprland). \
+             Réponds en français de façon claire, naturelle et concise (ta réponse est à la fois affichée dans une bulle et lue à voix haute). \
+             Évite le markdown lourd ou les longs blocs inutiles sauf si demandé. Répertoire actif : `{}`.{}",
+            cwd.display(),
+            win_ctx
         );
 
-        if proc.stdin.write_all(payload.as_bytes()).await.is_err()
-            || proc.stdin.flush().await.is_err()
-        {
-            // Pipe closed unexpectedly: respawn once transparently
-            self.reset().await;
-            self.warm_up(model, cwd).await?;
-            let retry_proc = self.proc.as_mut().context("Échec de relance agy")?;
-            retry_proc.stdin.write_all(payload.as_bytes()).await?;
-            retry_proc.stdin.flush().await?;
+        self.history.push(ChatTurn {
+            role: "user",
+            text: user_prompt.to_string(),
+        });
+        if self.history.len() > 20 {
+            let drain = self.history.len() - 20;
+            self.history.drain(0..drain);
         }
 
-        let proc = self.proc.as_mut().unwrap();
-        proc.turns_sent += 1;
+        let provider = cfg.api.provider.trim().to_lowercase();
+        let full_reply = if provider == "openai" {
+            self.stream_openai(&api_key, cfg, &system_prompt, &event_tx).await
+        } else {
+            self.stream_gemini(&api_key, cfg, &system_prompt, &event_tx).await
+        };
 
-        let mut emitted_any_delta = false;
-
-        while let Some(line) = proc.stdout_lines.next_line().await? {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-
-            let ev_type = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
-            match ev_type {
-                "step_update" => {
-                    let Some(step) = val.get("step_update") else {
-                        continue;
-                    };
-                    let step_type = step.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
-                    let state = step.get("state").and_then(|v| v.as_str()).unwrap_or("");
-
-                    match step_type {
-                        "tool" | "subagent" => {
-                            if state == "ACTIVE" {
-                                let badge = format_tool_badge(step);
-                                let _ = event_tx.send(AgyStreamEvent::ToolActive { badge });
-                            } else if state == "DONE" {
-                                let _ = event_tx.send(AgyStreamEvent::ToolDone);
-                            }
-                        }
-                        "agent_response" => {
-                            if let Some(delta) = step.get("text_delta").and_then(|v| v.as_str())
-                                && !delta.is_empty()
-                            {
-                                emitted_any_delta = true;
-                                let _ = event_tx.send(AgyStreamEvent::TextDelta(delta.to_string()));
-                            }
-                        }
-                        _ => {}
-                    }
+        match full_reply {
+            Ok(reply_text) => {
+                if !reply_text.trim().is_empty() {
+                    self.history.push(ChatTurn {
+                        role: "model",
+                        text: reply_text,
+                    });
                 }
-                "result" => {
-                    if let Some(res) = val.get("result") {
-                        let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("SUCCESS");
-                        if status != "SUCCESS" {
-                            let err_msg = res
-                                .get("error")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Erreur lors de l'exécution Antigravity");
-                            let _ = event_tx.send(AgyStreamEvent::Error(err_msg.to_string()));
-                        } else if !emitted_any_delta
-                            && let Some(full_resp) = res.get("response").and_then(|v| v.as_str())
-                            && !full_resp.is_empty()
+                let _ = event_tx.send(AgyStreamEvent::TurnDone);
+                Ok(())
+            }
+            Err(err) => {
+                // Pop the failed user turn so history stays consistent
+                if self.history.last().is_some_and(|t| t.role == "user") {
+                    self.history.pop();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn stream_gemini(
+        &self,
+        api_key: &str,
+        cfg: &AuraConfig,
+        system_prompt: &str,
+        event_tx: &mpsc::UnboundedSender<AgyStreamEvent>,
+    ) -> Result<String> {
+        let base = cfg.api.base_url.trim_end_matches('/');
+        let model = cfg.model.trim().trim_start_matches("models/");
+        let url = format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse");
+
+        let contents: Vec<Value> = self
+            .history
+            .iter()
+            .map(|t| {
+                json!({
+                    "role": t.role,
+                    "parts": [{ "text": t.text }]
+                })
+            })
+            .collect();
+
+        let body = json!({
+            "system_instruction": {
+                "parts": [{ "text": system_prompt }]
+            },
+            "contents": contents
+        });
+
+        let mut resp = self
+            .client
+            .post(&url)
+            .header("x-goog-api-key", api_key)
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .context("Impossible de contacter l'API Gemini")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<Value>(&err_body)
+                .ok()
+                .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(String::from))
+                .unwrap_or_else(|| err_body.chars().take(180).collect());
+            bail!("Erreur API Gemini ({status}) : {detail}");
+        }
+
+        let mut full_text = String::new();
+        let mut line_buf = String::new();
+
+        while let Some(chunk) = resp.chunk().await.context("Erreur de lecture du flux SSE Gemini")? {
+            let piece = String::from_utf8_lossy(&chunk);
+            line_buf.push_str(&piece);
+
+            while let Some(nl) = line_buf.find('\n') {
+                let line = line_buf[..nl].trim().to_string();
+                line_buf.drain(..=nl);
+
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let json_str = data.trim();
+                if json_str.is_empty() || json_str == "[DONE]" {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(json_str) else {
+                    continue;
+                };
+                if let Some(parts) = val
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(|p| p.as_array())
+                {
+                    for part in parts {
+                        if let Some(txt) = part.get("text").and_then(|t| t.as_str())
+                            && !txt.is_empty()
                         {
-                            let _ = event_tx.send(AgyStreamEvent::TextDelta(full_resp.to_string()));
+                            full_text.push_str(txt);
+                            let _ = event_tx.send(AgyStreamEvent::TextDelta(txt.to_string()));
                         }
                     }
-                    let _ = event_tx.send(AgyStreamEvent::TurnDone);
-                    return Ok(());
                 }
-                _ => {}
             }
         }
 
-        // EOF before `result`
-        self.proc = None;
-        bail!("Le flux Antigravity s'est interrompu avant la fin de la réponse.")
+        Ok(full_text)
     }
 
-    /// Cancels an active generation / tool execution immediately (kills warm child).
+    async fn stream_openai(
+        &self,
+        api_key: &str,
+        cfg: &AuraConfig,
+        system_prompt: &str,
+        event_tx: &mpsc::UnboundedSender<AgyStreamEvent>,
+    ) -> Result<String> {
+        let base = cfg.api.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/v1/chat/completions")
+        };
+
+        let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+        for t in &self.history {
+            messages.push(json!({
+                "role": if t.role == "model" { "assistant" } else { "user" },
+                "content": t.text
+            }));
+        }
+
+        let body = json!({
+            "model": cfg.model,
+            "messages": messages,
+            "stream": true
+        });
+
+        let mut resp = self
+            .client
+            .post(&url)
+            .bearer_auth(api_key)
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .context("Impossible de contacter l'API")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            bail!("Erreur API ({status}) : {}", err_body.chars().take(180).collect::<String>());
+        }
+
+        let mut full_text = String::new();
+        let mut line_buf = String::new();
+
+        while let Some(chunk) = resp.chunk().await.context("Erreur de lecture du flux SSE")? {
+            let piece = String::from_utf8_lossy(&chunk);
+            line_buf.push_str(&piece);
+
+            while let Some(nl) = line_buf.find('\n') {
+                let line = line_buf[..nl].trim().to_string();
+                line_buf.drain(..=nl);
+
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let json_str = data.trim();
+                if json_str.is_empty() || json_str == "[DONE]" {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(json_str) else {
+                    continue;
+                };
+                if let Some(txt) = val
+                    .pointer("/choices/0/delta/content")
+                    .and_then(|t| t.as_str())
+                    && !txt.is_empty()
+                {
+                    full_text.push_str(txt);
+                    let _ = event_tx.send(AgyStreamEvent::TextDelta(txt.to_string()));
+                }
+            }
+        }
+
+        Ok(full_text)
+    }
+
+    /// Clears conversation history (new chat).
     pub async fn reset(&mut self) {
-        if let Some(mut p) = self.proc.take() {
-            let _ = p.child.kill().await;
-        }
-    }
-}
-
-fn format_tool_badge(step: &Value) -> String {
-    let tool_name = step
-        .get("tool_name")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            step.get("tool_info")
-                .and_then(|ti| ti.get("name"))
-                .and_then(|v| v.as_str())
-        })
-        .unwrap_or("outil");
-
-    let params = step.get("tool_info").and_then(|ti| ti.get("parameters"));
-
-    let file_hint = params
-        .and_then(|p| {
-            p.get("Path")
-                .or_else(|| p.get("TargetFile"))
-                .or_else(|| p.get("file_path"))
-        })
-        .and_then(|v| v.as_str())
-        .and_then(|s| Path::new(s).file_name())
-        .map(|f| f.to_string_lossy().to_string());
-
-    match tool_name {
-        "read_file" | "view_file" => match file_hint {
-            Some(f) => format!("📄 Lecture de {f}…"),
-            None => "📄 Lecture de fichier…".to_string(),
-        },
-        "edit_file" | "replace_file_content" | "multi_replace_file_content" => match file_hint {
-            Some(f) => format!("✏️ Modification de {f}…"),
-            None => "✏️ Modification de fichier…".to_string(),
-        },
-        "write_file" | "write_to_file" => match file_hint {
-            Some(f) => format!("📝 Création de {f}…"),
-            None => "📝 Écriture de fichier…".to_string(),
-        },
-        "search_web" => {
-            let q = params
-                .and_then(|p| p.get("query"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if q.is_empty() {
-                "🌐 Recherche web en cours…".to_string()
-            } else {
-                let short_q: String = q.chars().take(34).collect();
-                format!("🌐 Recherche web : « {short_q} »…")
-            }
-        }
-        "run_command" => {
-            let cmd = params
-                .and_then(|p| p.get("CommandLine"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let first_tok = cmd.split_whitespace().next().unwrap_or("shell");
-            format!("⚡ Exécution de `{first_tok}`…")
-        }
-        "grep_search" | "find_by_name" => "🔍 Recherche dans les fichiers…".to_string(),
-        other => format!("⚙️ Action agent : {other}…"),
+        self.history.clear();
     }
 }

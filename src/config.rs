@@ -5,10 +5,12 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuraConfig {
-    /// Default Antigravity model ID (gemini-4-hydrogen-low, gemini-4-hydrogen-medium, gemini-4-hydrogen-high)
+    /// Default Gemini API model ID (e.g. gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.8-flash)
     pub model: String,
     /// UI host mode: "auto" (uses omarchy-dynamic-island if installed), "island", or "standalone"
     pub ui_mode: String,
+    /// Direct API key configuration (Gemini Developer API or OpenAI-compatible endpoint)
+    pub api: ApiConfig,
     /// Seconds to keep warm models/processes alive before exiting to 0 MB RAM
     pub warm_ttl_secs: u64,
     /// Post-speech silence duration (ms) before finalizing a voice request
@@ -20,6 +22,62 @@ pub struct AuraConfig {
     pub stt: SttConfig,
     pub tts: TtsConfig,
     pub wake_word: WakeWordConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiConfig {
+    /// "gemini" (Google Gemini API, default) or "openai" (OpenAI-compatible /v1/chat/completions)
+    pub provider: String,
+    /// Optional API key stored directly in config.toml (if empty, reads from `api_key_env` or ~/.config/aura/api_key)
+    pub api_key: String,
+    /// Environment variable name holding the API key (default: GEMINI_API_KEY)
+    pub api_key_env: String,
+    /// Base URL for the API (default: https://generativelanguage.googleapis.com)
+    pub base_url: String,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            provider: "gemini".to_string(),
+            api_key: String::new(),
+            api_key_env: "GEMINI_API_KEY".to_string(),
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+        }
+    }
+}
+
+impl ApiConfig {
+    /// Resolves the API key from: 1) config.toml `api.api_key`, 2) env var `api.api_key_env`
+    /// (or `GOOGLE_API_KEY`), 3) `~/.config/aura/api_key`.
+    pub fn resolve_key(&self) -> Option<String> {
+        let direct = self.api_key.trim();
+        if !direct.is_empty() {
+            return Some(direct.to_string());
+        }
+        if !self.api_key_env.trim().is_empty()
+            && let Ok(v) = std::env::var(self.api_key_env.trim())
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
+        if let Ok(v) = std::env::var("GOOGLE_API_KEY")
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
+        if let Some(cfg_dir) = dirs::config_dir() {
+            let key_file = cfg_dir.join("aura/api_key");
+            if let Ok(raw) = fs::read_to_string(key_file) {
+                let k = raw.trim();
+                if !k.is_empty() {
+                    return Some(k.to_string());
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,8 +174,9 @@ impl Default for WakeWordConfig {
 impl Default for AuraConfig {
     fn default() -> Self {
         Self {
-            model: "gemini-4-hydrogen-low".to_string(),
+            model: "gemini-3.5-flash".to_string(),
             ui_mode: "auto".to_string(),
+            api: ApiConfig::default(),
             warm_ttl_secs: 1800,
             vad_silence_ms: 1150,
             vad_threshold: 0.35,
@@ -155,6 +214,10 @@ impl AuraConfig {
                 cfg.stt.threads = 4;
                 upgraded = true;
             }
+            if cfg.model.starts_with("gemini-4-hydrogen-") {
+                cfg.model = "gemini-3.5-flash".to_string();
+                upgraded = true;
+            }
             if upgraded && let Ok(serialized) = toml::to_string_pretty(&cfg) {
                 let _ = fs::write(&path, serialized);
             }
@@ -185,19 +248,19 @@ impl AuraConfig {
 
     pub fn short_model_label(model: &str) -> String {
         match model {
-            "gemini-4-hydrogen-low" => "H4 · Low".to_string(),
-            "gemini-4-hydrogen-medium" => "H4 · Med".to_string(),
-            "gemini-4-hydrogen-high" => "H4 · High".to_string(),
-            "gemini-4-hydrogen-xhigh" => "H4 · XHigh".to_string(),
+            "gemini-3.5-flash-lite" => "G3.5 · Lite".to_string(),
+            "gemini-3.5-flash" => "G3.5 · Flash".to_string(),
+            "gemini-3.8-flash" => "G3.8 · Flash".to_string(),
+            "gemini-2.5-flash" => "G2.5 · Flash".to_string(),
             other => other.to_string(),
         }
     }
 
     pub fn next_hydrogen_tier(current: &str) -> &'static str {
         match current {
-            "gemini-4-hydrogen-low" => "gemini-4-hydrogen-medium",
-            "gemini-4-hydrogen-medium" => "gemini-4-hydrogen-high",
-            _ => "gemini-4-hydrogen-low",
+            "gemini-3.5-flash-lite" => "gemini-3.5-flash",
+            "gemini-3.5-flash" => "gemini-3.8-flash",
+            _ => "gemini-3.5-flash-lite",
         }
     }
 
