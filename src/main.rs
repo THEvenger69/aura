@@ -1152,9 +1152,12 @@ async fn run_agent_turn_inner(state: Arc<Mutex<DaemonState>>, prompt: String) {
         return;
     }
 
-    // 2. AI FALLBACK: Only escalate to Gemini 4 Hydrogen via Antigravity when not handled locally
+    // 2. AI FALLBACK: Reload config.toml fresh so manual api_key/model edits apply immediately
     let (cfg, ctx, agy, tts, ui_tx) = {
-        let st = state.lock().await;
+        let mut st = state.lock().await;
+        let fresh = AuraConfig::load_or_create();
+        st.cfg.model = fresh.model;
+        st.cfg.api = fresh.api;
         let _ = st.ui_tx.send(UiEvent::StreamClear);
         let _ = st.ui_tx.send(UiEvent::TranscriptReady(prompt.clone()));
         let _ = st.ui_tx.send(UiEvent::SetMode {

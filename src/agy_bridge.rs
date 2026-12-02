@@ -115,8 +115,21 @@ impl AgyBridge {
         event_tx: &mpsc::UnboundedSender<AgyStreamEvent>,
     ) -> Result<String> {
         let base = cfg.api.base_url.trim_end_matches('/');
-        let model = cfg.model.trim().trim_start_matches("models/");
-        let url = format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse");
+        let primary = cfg.model.trim().trim_start_matches("models/").to_string();
+
+        // Build candidate list: user's chosen model first, then resilient Gemini Flash fallbacks
+        // in case of transient Google HTTP 503 ("high demand") spikes.
+        let mut candidates = vec![primary.clone()];
+        for fb in [
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash",
+        ] {
+            if !candidates.iter().any(|c| c == fb) {
+                candidates.push(fb.to_string());
+            }
+        }
 
         let contents: Vec<Value> = self
             .history
@@ -136,25 +149,46 @@ impl AgyBridge {
             "contents": contents
         });
 
-        let mut resp = self
-            .client
-            .post(&url)
-            .header("x-goog-api-key", api_key)
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .context("Impossible de contacter l'API Gemini")?;
+        let mut last_err = String::new();
+        let mut resp_opt = None;
 
-        if !resp.status().is_success() {
+        for (idx, model) in candidates.iter().enumerate() {
+            let url = format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse");
+            let resp = self
+                .client
+                .post(&url)
+                .header("x-goog-api-key", api_key)
+                .header("content-type", "application/json")
+                .json(&body)
+                .send()
+                .await
+                .context("Impossible de contacter l'API Gemini")?;
+
+            if resp.status().is_success() {
+                resp_opt = Some(resp);
+                break;
+            }
+
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
             let detail = serde_json::from_str::<Value>(&err_body)
                 .ok()
                 .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(String::from))
                 .unwrap_or_else(|| err_body.chars().take(180).collect());
-            bail!("Erreur API Gemini ({status}) : {detail}");
+            last_err = format!("Erreur API Gemini ({status} sur {model}) : {detail}");
+
+            // Only retry/fallback on transient overload (503 Service Unavailable / 429 Too Many Requests / 500)
+            let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504);
+            if !retryable || idx + 1 >= candidates.len() {
+                bail!("{last_err}");
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
         }
+
+        let mut resp = match resp_opt {
+            Some(r) => r,
+            None => bail!("{last_err}"),
+        };
 
         let mut full_text = String::new();
         let mut line_buf = String::new();
