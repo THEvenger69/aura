@@ -1,3 +1,4 @@
+use crate::agent_tools::{execute_tool, format_badge, gemini_tool_declarations};
 use crate::config::AuraConfig;
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
@@ -6,8 +7,9 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+const MAX_AGENT_STEPS: usize = 12;
+
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum AgyStreamEvent {
     ToolActive { badge: String },
     ToolDone,
@@ -16,17 +18,15 @@ pub enum AgyStreamEvent {
     Error(String),
 }
 
-#[derive(Debug, Clone)]
-struct ChatTurn {
-    role: &'static str, // "user" | "model"
-    text: String,
-}
-
-/// Direct streaming API client (Google Gemini API or OpenAI-compatible endpoint) using an API key.
-/// Preserves multi-turn conversation history in memory and streams SSE deltas in real time.
+/// Autonomous multi-step streaming agent over Google Gemini API (or OpenAI-compatible endpoint)
+/// using an API key + native Function Calling (`run_command`, `read_file`, `write_file`,
+/// `edit_file`, `list_dir`, `search_files`, `open_url_or_app`, `web_fetch`).
 pub struct AgyBridge {
     client: Client,
-    history: Vec<ChatTurn>,
+    /// Native Gemini `contents` history (preserves `functionCall`, `thoughtSignature`, `functionResponse`)
+    gemini_history: Vec<Value>,
+    /// Fallback plain history for OpenAI-compatible providers
+    openai_history: Vec<(String, String)>,
 }
 
 impl AgyBridge {
@@ -37,11 +37,13 @@ impl AgyBridge {
             .unwrap_or_else(|_| Client::new());
         Self {
             client,
-            history: Vec::new(),
+            gemini_history: Vec::new(),
+            openai_history: Vec::new(),
         }
     }
 
-    /// Sends a user prompt via API key and streams back text deltas in real time.
+    /// Runs an autonomous multi-step agent turn via API key, executing local tools as needed
+    /// and streaming text deltas in real time.
     pub async fn run_turn(
         &mut self,
         user_prompt: &str,
@@ -63,62 +65,119 @@ impl AgyBridge {
             format!(" Fenêtre active : « {} ».", window_title)
         };
         let system_prompt = format!(
-            "Tu es Aura, un assistant vocal et écrit fluide sur Linux (Omarchy/Hyprland). \
-             Réponds en français de façon claire, naturelle et concise (ta réponse est à la fois affichée dans une bulle et lue à voix haute). \
-             Évite le markdown lourd ou les longs blocs inutiles sauf si demandé. Répertoire actif : `{}`.{}",
+            "Tu es Aura, un agent autonome rapide (mode Turbo) intégré à Linux Omarchy/Hyprland. \
+             Tu disposes d'outils réels pour agir directement sur l'ordinateur de l'utilisateur : \
+             run_command (bash), read_file, write_file, edit_file, list_dir, search_files, open_url_or_app et web_fetch. \
+             Dès que l'utilisateur te demande une action, une vérification, une modification de fichier, une commande système ou une recherche locale, \
+             EXÉCUTE-LA directement avec tes outils sans demander de permission inutile. \
+             Réponds ensuite en français de façon claire, naturelle et concise (ta réponse est affichée dans une bulle et lue à voix haute). \
+             Répertoire actif : `{}`.{}",
             cwd.display(),
             win_ctx
         );
 
-        self.history.push(ChatTurn {
-            role: "user",
-            text: user_prompt.to_string(),
-        });
-        if self.history.len() > 20 {
-            let drain = self.history.len() - 20;
-            self.history.drain(0..drain);
-        }
-
         let provider = cfg.api.provider.trim().to_lowercase();
-        let full_reply = if provider == "openai" {
-            self.stream_openai(&api_key, cfg, &system_prompt, &event_tx).await
+        if provider == "openai" {
+            self.run_openai_turn(&api_key, cfg, user_prompt, &system_prompt, &event_tx)
+                .await
         } else {
-            self.stream_gemini(&api_key, cfg, &system_prompt, &event_tx).await
-        };
-
-        match full_reply {
-            Ok(reply_text) => {
-                if !reply_text.trim().is_empty() {
-                    self.history.push(ChatTurn {
-                        role: "model",
-                        text: reply_text,
-                    });
-                }
-                let _ = event_tx.send(AgyStreamEvent::TurnDone);
-                Ok(())
-            }
-            Err(err) => {
-                // Pop the failed user turn so history stays consistent
-                if self.history.last().is_some_and(|t| t.role == "user") {
-                    self.history.pop();
-                }
-                Err(err)
-            }
+            self.run_gemini_agent_loop(&api_key, cfg, user_prompt, &system_prompt, cwd, &event_tx)
+                .await
         }
     }
 
-    async fn stream_gemini(
+    async fn run_gemini_agent_loop(
+        &mut self,
+        api_key: &str,
+        cfg: &AuraConfig,
+        user_prompt: &str,
+        system_prompt: &str,
+        cwd: &Path,
+        event_tx: &mpsc::UnboundedSender<AgyStreamEvent>,
+    ) -> Result<()> {
+        let prev_len = self.gemini_history.len();
+        self.gemini_history.push(json!({
+            "role": "user",
+            "parts": [{ "text": user_prompt }]
+        }));
+
+        let tools = gemini_tool_declarations();
+
+        for _step in 0..MAX_AGENT_STEPS {
+            let step_res = self
+                .stream_gemini_once(api_key, cfg, system_prompt, &tools, event_tx)
+                .await;
+
+            let (model_parts, function_calls) = match step_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.gemini_history.truncate(prev_len);
+                    return Err(err);
+                }
+            };
+
+            if !model_parts.is_empty() {
+                self.gemini_history.push(json!({
+                    "role": "model",
+                    "parts": model_parts,
+                }));
+            }
+
+            if function_calls.is_empty() {
+                // Trim history cleanly if very long (keep recent turns starting on a user message)
+                if self.gemini_history.len() > 28 {
+                    let cut = self.gemini_history.len() - 20;
+                    let mut start = cut;
+                    while start < self.gemini_history.len()
+                        && self.gemini_history[start].get("role").and_then(|r| r.as_str()) != Some("user")
+                    {
+                        start += 1;
+                    }
+                    if start < self.gemini_history.len() {
+                        self.gemini_history.drain(0..start);
+                    }
+                }
+                let _ = event_tx.send(AgyStreamEvent::TurnDone);
+                return Ok(());
+            }
+
+            // Execute all requested tool calls autonomously and feed their results back to Gemini
+            let mut response_parts = Vec::with_capacity(function_calls.len());
+            for (name, args) in function_calls {
+                let badge = format_badge(&name, &args);
+                let _ = event_tx.send(AgyStreamEvent::ToolActive { badge });
+                let result = execute_tool(&name, &args, cwd, &self.client).await;
+                let _ = event_tx.send(AgyStreamEvent::ToolDone);
+
+                response_parts.push(json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": { "result": result }
+                    }
+                }));
+            }
+
+            self.gemini_history.push(json!({
+                "role": "user",
+                "parts": response_parts,
+            }));
+        }
+
+        let _ = event_tx.send(AgyStreamEvent::TurnDone);
+        Ok(())
+    }
+
+    async fn stream_gemini_once(
         &self,
         api_key: &str,
         cfg: &AuraConfig,
         system_prompt: &str,
+        tools: &Value,
         event_tx: &mpsc::UnboundedSender<AgyStreamEvent>,
-    ) -> Result<String> {
+    ) -> Result<(Vec<Value>, Vec<(String, Value)>)> {
         let base = cfg.api.base_url.trim_end_matches('/');
         let primary = cfg.model.trim().trim_start_matches("models/").to_string();
 
-        // Build candidate list: user's chosen model first, then resilient Gemini Flash fallbacks
-        // in case of transient Google HTTP 503 ("high demand") spikes.
         let mut candidates = vec![primary.clone()];
         for fb in [
             "gemini-4-hydrogen",
@@ -131,22 +190,12 @@ impl AgyBridge {
             }
         }
 
-        let contents: Vec<Value> = self
-            .history
-            .iter()
-            .map(|t| {
-                json!({
-                    "role": t.role,
-                    "parts": [{ "text": t.text }]
-                })
-            })
-            .collect();
-
         let body = json!({
             "system_instruction": {
                 "parts": [{ "text": system_prompt }]
             },
-            "contents": contents
+            "tools": tools,
+            "contents": self.gemini_history
         });
 
         let mut last_err = String::new();
@@ -177,7 +226,6 @@ impl AgyBridge {
                 .unwrap_or_else(|| err_body.chars().take(180).collect());
             last_err = format!("Erreur API Gemini ({status} sur {model}) : {detail}");
 
-            // Only retry/fallback on transient overload (503 Service Unavailable / 429 Too Many Requests / 500)
             let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504);
             if !retryable || idx + 1 >= candidates.len() {
                 bail!("{last_err}");
@@ -190,7 +238,9 @@ impl AgyBridge {
             None => bail!("{last_err}"),
         };
 
-        let mut full_text = String::new();
+        let mut collected_parts: Vec<Value> = Vec::new();
+        let mut function_calls: Vec<(String, Value)> = Vec::new();
+        let mut aggregated_text = String::new();
         let mut line_buf = String::new();
 
         while let Some(chunk) = resp.chunk().await.context("Erreur de lecture du flux SSE Gemini")? {
@@ -216,27 +266,53 @@ impl AgyBridge {
                     .and_then(|p| p.as_array())
                 {
                     for part in parts {
-                        if let Some(txt) = part.get("text").and_then(|t| t.as_str())
-                            && !txt.is_empty()
-                        {
-                            full_text.push_str(txt);
-                            let _ = event_tx.send(AgyStreamEvent::TextDelta(txt.to_string()));
+                        let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                        if let Some(fc) = part.get("functionCall") {
+                            let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            if !name.is_empty() {
+                                function_calls.push((name, args));
+                                // Preserve exact part (including thoughtSignature if present)
+                                collected_parts.push(part.clone());
+                            }
+                        } else if let Some(txt) = part.get("text").and_then(|t| t.as_str()) {
+                            if is_thought {
+                                // Keep thought part in history if signed, but never display or speak it
+                                if part.get("thoughtSignature").is_some() {
+                                    collected_parts.push(part.clone());
+                                }
+                            } else if !txt.is_empty() {
+                                aggregated_text.push_str(txt);
+                                let _ = event_tx.send(AgyStreamEvent::TextDelta(txt.to_string()));
+                            }
                         }
                     }
                 }
             }
         }
 
-        Ok(full_text)
+        if !aggregated_text.is_empty() {
+            collected_parts.insert(0, json!({ "text": aggregated_text }));
+        }
+
+        Ok((collected_parts, function_calls))
     }
 
-    async fn stream_openai(
-        &self,
+    async fn run_openai_turn(
+        &mut self,
         api_key: &str,
         cfg: &AuraConfig,
+        user_prompt: &str,
         system_prompt: &str,
         event_tx: &mpsc::UnboundedSender<AgyStreamEvent>,
-    ) -> Result<String> {
+    ) -> Result<()> {
+        self.openai_history.push(("user".to_string(), user_prompt.to_string()));
+        if self.openai_history.len() > 20 {
+            let drain = self.openai_history.len() - 20;
+            self.openai_history.drain(0..drain);
+        }
+
         let base = cfg.api.base_url.trim_end_matches('/');
         let url = if base.ends_with("/chat/completions") {
             base.to_string()
@@ -245,11 +321,8 @@ impl AgyBridge {
         };
 
         let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
-        for t in &self.history {
-            messages.push(json!({
-                "role": if t.role == "model" { "assistant" } else { "user" },
-                "content": t.text
-            }));
+        for (role, text) in &self.openai_history {
+            messages.push(json!({ "role": role, "content": text }));
         }
 
         let body = json!({
@@ -269,6 +342,7 @@ impl AgyBridge {
             .context("Impossible de contacter l'API")?;
 
         if !resp.status().is_success() {
+            self.openai_history.pop();
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
             bail!("Erreur API ({status}) : {}", err_body.chars().take(180).collect::<String>());
@@ -306,11 +380,16 @@ impl AgyBridge {
             }
         }
 
-        Ok(full_text)
+        if !full_text.trim().is_empty() {
+            self.openai_history.push(("assistant".to_string(), full_text));
+        }
+        let _ = event_tx.send(AgyStreamEvent::TurnDone);
+        Ok(())
     }
 
     /// Clears conversation history (new chat).
     pub async fn reset(&mut self) {
-        self.history.clear();
+        self.gemini_history.clear();
+        self.openai_history.clear();
     }
 }

@@ -1,3 +1,4 @@
+mod agent_tools;
 mod agy_bridge;
 mod audio_capture;
 mod config;
