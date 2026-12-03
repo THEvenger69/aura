@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 const MAX_AGENT_STEPS: usize = 12;
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum AgyStreamEvent {
     ToolActive { badge: String },
     ToolDone,
@@ -70,7 +71,9 @@ impl AgyBridge {
              run_command (bash), read_file, write_file, edit_file, list_dir, search_files, open_url_or_app et web_fetch. \
              Dès que l'utilisateur te demande une action, une vérification, une modification de fichier, une commande système ou une recherche locale, \
              EXÉCUTE-LA directement avec tes outils sans demander de permission inutile. \
-             Réponds ensuite en français de façon claire, naturelle et concise (ta réponse est affichée dans une bulle et lue à voix haute). \
+             Une fois l'action terminée, confirme TOUJOURS de façon ultra-courte et naturelle en français \
+             (par exemple « C'est fait. » ou « C'est bon, … » en une courte phrase maximum, sauf si l'utilisateur demande une explication ou une liste). \
+             Ta réponse est affichée dans une bulle et lue à voix haute. \
              Répertoire actif : `{}`.{}",
             cwd.display(),
             win_ctx
@@ -102,19 +105,25 @@ impl AgyBridge {
         }));
 
         let tools = gemini_tool_declarations();
+        let mut executed_any_tool = false;
+        let mut emitted_final_text = false;
 
         for _step in 0..MAX_AGENT_STEPS {
             let step_res = self
                 .stream_gemini_once(api_key, cfg, system_prompt, &tools, event_tx)
                 .await;
 
-            let (model_parts, function_calls) = match step_res {
-                Ok(pair) => pair,
+            let (model_parts, function_calls, step_had_text) = match step_res {
+                Ok(triple) => triple,
                 Err(err) => {
                     self.gemini_history.truncate(prev_len);
                     return Err(err);
                 }
             };
+
+            if step_had_text && function_calls.is_empty() {
+                emitted_final_text = true;
+            }
 
             if !model_parts.is_empty() {
                 self.gemini_history.push(json!({
@@ -124,6 +133,10 @@ impl AgyBridge {
             }
 
             if function_calls.is_empty() {
+                // Guarantee a brief spoken & displayed confirmation when tools ran without final text
+                if executed_any_tool && !emitted_final_text {
+                    let _ = event_tx.send(AgyStreamEvent::TextDelta("C'est fait.".to_string()));
+                }
                 // Trim history cleanly if very long (keep recent turns starting on a user message)
                 if self.gemini_history.len() > 28 {
                     let cut = self.gemini_history.len() - 20;
@@ -140,6 +153,8 @@ impl AgyBridge {
                 let _ = event_tx.send(AgyStreamEvent::TurnDone);
                 return Ok(());
             }
+
+            executed_any_tool = true;
 
             // Execute all requested tool calls autonomously and feed their results back to Gemini
             let mut response_parts = Vec::with_capacity(function_calls.len());
@@ -163,6 +178,9 @@ impl AgyBridge {
             }));
         }
 
+        if executed_any_tool && !emitted_final_text {
+            let _ = event_tx.send(AgyStreamEvent::TextDelta("C'est fait.".to_string()));
+        }
         let _ = event_tx.send(AgyStreamEvent::TurnDone);
         Ok(())
     }
@@ -174,7 +192,7 @@ impl AgyBridge {
         system_prompt: &str,
         tools: &Value,
         event_tx: &mpsc::UnboundedSender<AgyStreamEvent>,
-    ) -> Result<(Vec<Value>, Vec<(String, Value)>)> {
+    ) -> Result<(Vec<Value>, Vec<(String, Value)>, bool)> {
         let base = cfg.api.base_url.trim_end_matches('/');
         let primary = cfg.model.trim().trim_start_matches("models/").to_string();
 
@@ -292,11 +310,12 @@ impl AgyBridge {
             }
         }
 
+        let had_text = !aggregated_text.trim().is_empty();
         if !aggregated_text.is_empty() {
             collected_parts.insert(0, json!({ "text": aggregated_text }));
         }
 
-        Ok((collected_parts, function_calls))
+        Ok((collected_parts, function_calls, had_text))
     }
 
     async fn run_openai_turn(
