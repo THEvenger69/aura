@@ -121,10 +121,10 @@ impl AgyBridge {
         // in case of transient Google HTTP 503 ("high demand") spikes.
         let mut candidates = vec![primary.clone()];
         for fb in [
+            "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
             "gemini-3.8-flash",
             "gemini-3.1-flash-lite",
-            "gemini-3.5-flash",
         ] {
             if !candidates.iter().any(|c| c == fb) {
                 candidates.push(fb.to_string());

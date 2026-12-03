@@ -174,7 +174,7 @@ impl Default for WakeWordConfig {
 impl Default for AuraConfig {
     fn default() -> Self {
         Self {
-            model: "gemini-3.5-flash".to_string(),
+            model: "gemini-4-hydrogen".to_string(),
             ui_mode: "auto".to_string(),
             api: ApiConfig::default(),
             warm_ttl_secs: 1800,
@@ -215,7 +215,7 @@ impl AuraConfig {
                 upgraded = true;
             }
             if cfg.model.starts_with("gemini-4-hydrogen-") {
-                cfg.model = "gemini-3.5-flash".to_string();
+                cfg.model = "gemini-4-hydrogen".to_string();
                 upgraded = true;
             }
             if upgraded && let Ok(serialized) = toml::to_string_pretty(&cfg) {
@@ -248,19 +248,22 @@ impl AuraConfig {
 
     pub fn short_model_label(model: &str) -> String {
         match model {
+            "gemini-4-hydrogen" => "G4 · Hydrogen".to_string(),
+            "gemini-4-neon" => "G4 · Neon".to_string(),
+            "gemini-4-argon" => "G4 · Argon".to_string(),
+            "gemini-4-carbon" => "G4 · Carbon".to_string(),
             "gemini-3.5-flash-lite" => "G3.5 · Lite".to_string(),
             "gemini-3.5-flash" => "G3.5 · Flash".to_string(),
             "gemini-3.8-flash" => "G3.8 · Flash".to_string(),
-            "gemini-2.5-flash" => "G2.5 · Flash".to_string(),
             other => other.to_string(),
         }
     }
 
     pub fn next_hydrogen_tier(current: &str) -> &'static str {
         match current {
-            "gemini-3.5-flash-lite" => "gemini-3.5-flash",
-            "gemini-3.5-flash" => "gemini-3.8-flash",
-            _ => "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen" => "gemini-4-neon",
+            "gemini-4-neon" => "gemini-3.5-flash-lite",
+            _ => "gemini-4-hydrogen",
         }
     }
 
